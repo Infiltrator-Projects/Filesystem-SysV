@@ -83,8 +83,8 @@ def run(binary, input_bytes, argv):
             # Map only explicitly supplied virtual input and output
             # names. The host filesystem is never accessed.
             name=bytes(u.mem_read(a,256)).split(b"\0")[0]
-            if name in (b"input",b"input.lzw"):state["offset"]=0;result(3)
-            elif name in (b"output",b"input") and b&3:result(4)
+            if name in (b"output",b"input") and b&3:result(4)
+            elif name in (b"input",b"input.lzw"):state["offset"]=0;result(3)
             else:result(2,True)
         elif num==6:result(0)
         elif num==8:result(4)
@@ -97,6 +97,10 @@ def run(binary, input_bytes, argv):
             pos=offset+(0 if c==0 else state["offset"] if c==1 else len(input_bytes))
             if 0<=pos<=len(input_bytes):state["offset"]=pos;result(pos)
             else:result(22,True)
+        elif num==105 and a in (0,1):
+            # ISC libc selects its SVR3/POSIX personality; our virtual
+            # syscall interface already implements the required subset.
+            result(0)
         elif num in (48,54):result(0 if num==48 else 25,num==54)
         elif num in (20,24,47):result(1)
         else:raise RuntimeError(f"unsupported virtual syscall {num} at {addr:x}")
