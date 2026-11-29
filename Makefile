@@ -34,3 +34,14 @@ check: carrier build/test_sysv build/test_sco_multilist
 	build/test_sco_multilist ./build/carrier/SYSV.so
 clean:
 	rm -rf build
+
+.PHONY: qualify-new stress-new concurrent-new
+build/qualify_sysv: tests/qualify_sysv.c Makefile
+	mkdir -p build
+	$(CC) $(BASE) $(CFLAGS) -o $@ $< -ldl -pthread
+qualify-new: all build/qualify_sysv
+	build/qualify_sysv ./build/SYSV.so --check
+stress-new: all build/qualify_sysv
+	build/qualify_sysv ./build/SYSV.so --stress
+concurrent-new: all build/qualify_sysv
+	build/qualify_sysv ./build/SYSV.so --concurrent

@@ -20,6 +20,16 @@ jobs:
       - run: |
           test "$(git hash-object Libraries/include/infiltratr/filesystem_module_v2.h)" = 2ef886bebb4e4e62290b1285fab630d4ec695f99
           make check
+      - name: New independent model and native resource qualification
+        run: make qualify-new stress-new concurrent-new
+      - name: Compare native resource counts against the untouched starting provider
+        run: |
+          mkdir -p build/baseline
+          git fetch --no-tags origin eceeab4104191e7b715bea441f06c0384a42d3f0
+          git show eceeab4104191e7b715bea441f06c0384a42d3f0:native/filesystems/sysv/sysv.c > build/baseline/sysv.c
+          cc -std=c11 -Wall -Wextra -Werror -O2 -I Libraries/include -fPIC -fvisibility=hidden -shared -Wl,-z,defs -o build/baseline/SYSV.so build/baseline/sysv.c
+          build/qualify_sysv ./build/baseline/SYSV.so --metrics
+          build/qualify_sysv ./build/SYSV.so --metrics
       - uses: actions/checkout@v4
         with:
           repository: jaylogue/retro-fuse
@@ -146,7 +156,7 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 build/v7_exchange ./build/SYSV.so build/v7-foreign.img build/v7-native.img
       - run: |
           make clean
-          make CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" check
+          make CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" check qualify-new
 
   publish:
     needs: read-only
