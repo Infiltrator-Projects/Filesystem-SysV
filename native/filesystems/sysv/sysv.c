@@ -19,7 +19,7 @@ enum { MAX_BLOCK=2048,INODE=64,DIRENT=16,SHORT_NAME=14,MAX_NAME=255,SLOTS=8,
 #define SYSV_BAD UINT32_C(0xcb096f43)
 #define SYSV_BAD_BLOCK UINT32_C(0xbadbc14b)
 #define SYSV_OK UINT32_C(0x7c269d38)
-enum {SYSV_R2,SYSV_R4,SYSV_XENIX,SYSV_COHERENT,SYSV_V7};
+enum {SYSV_R2,SYSV_R4,SYSV_XENIX,SYSV_COHERENT,SYSV_V7,SYSV_PDP_S5};
 typedef struct {unsigned fsize,nfree,free,ninode,inodes,time,tfree,tinode,label,cache,chunk,dirty,bytes;} Layout;
 /* Native offsets derived from the packed historical superblock layouts.
  * R4 aligns the 32-bit fields to four bytes; the other formats use two.
@@ -29,7 +29,9 @@ static const Layout layouts[]={
  {4,8,12,212,216,420,432,436,440,50,4,500,512},
  {2,6,8,408,410,614,618,622,632,100,2,644,1024},
  {2,6,8,264,266,470,474,478,484,64,2,468,512},
- {2,6,8,208,210,414,418,422,428,50,2,412,512}
+ {2,6,8,208,210,414,418,422,428,50,2,412,512},
+ /* Pre-signature PDP System V: s_dinfo[4] precedes free totals. */
+ {2,6,8,208,210,414,426,430,432,50,2,412,512}
 };
 typedef struct {uint64_t bytes;uint32_t ptr[13];uint32_t type;} Tree;
 typedef struct {Tree tree;uint32_t id,mode,uid,gid,type;} Node;
@@ -429,6 +431,17 @@ static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocato
     }
     return rc;
 }
+/* The original PDP System V and V7 share unsigned inode geometry but
+ * differ in the superblock tail. Explicit selection is mandatory for
+ * writing a pre-signature S5 image; never overwrite its device info
+ * using the V7 layout. The option is an exact, bounded byte string. */
+static int pdp_s5_option(const IfsFsHostRuntimeV2 *h)
+{
+    static const char option[]="pdp-s5-stateless";
+    return h->structure_bytes>=IFS_FS_HOST_V2_OPTIONS_BYTES&&h->options_format_id&&
+        same_string(h->options_format_id,"sysv")&&h->options_data&&
+        h->options_bytes==sizeof(option)-1&&same(h->options_data,option,sizeof(option)-1);
+}
 static int discover(const IfsFsHostRuntimeV2 *h,Volume *out,int allow_allocator_repair)
 {
     if(!ifs_fs_host_v2_valid(h))return IFS_FS_INVALID;
@@ -437,6 +450,13 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out,int allow_allocator_
     if(h->volume_bytes<1024)return IFS_FS_NOT_FOUND;
     uint8_t sb[1024];v.super_at=512;
     int rc=rd(&v,512,sb,512);if(rc)return rc;
+    if(pdp_s5_option(h)){
+        if(u32(sb+504,2)||u32(sb+508,2)||sb[412]>1)return IFS_FS_UNSUPPORTED;
+        v.be=2;v.block=512;v.flavor=SYSV_PDP_S5;v.variant=16;v.recovery=sb[412]!=0;
+        rc=load_layout(&v,sb,1,allow_allocator_repair);
+        if(rc){dispose(&v);return rc;}
+        *out=v;return IFS_FS_OK;
+    }
     /* Historical System V floppy/track offsets: scan only documented
      * placements and require an unambiguous signed superblock. */
     if(!signed_super(sb,0)&&!signed_super(sb,1)){
@@ -517,6 +537,16 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out,int allow_allocator_
                 }}
             }
             if(matches!=1){if(matches)dispose(&winner);return matches?IFS_FS_UNSUPPORTED:IFS_FS_NOT_FOUND;}
+            /* A positive exact S5 total plus an impossible V7 total is
+             * evidence of the older S5 tail, not a license to guess on
+             * mutation. Expose the verified read-only S5 interpretation;
+             * a writer must select the explicit configuration above. */
+            if(winner.be==2&&u32(sb+504,2)==0&&u32(sb+508,2)==0&&
+               winner.free_blocks&&u32(sb+426,2)==winner.free_blocks&&
+               u32(sb+418,2)>winner.blocks&&u16(sb+430,2)<=winner.inodes){
+                if(!(h->capabilities&IFS_FS_HOST_READ_ONLY)&&allow_allocator_repair){dispose(&winner);return IFS_FS_UNSUPPORTED;}
+                winner.flavor=SYSV_PDP_S5;winner.variant=16;copy(winner.label,sb+432,6);
+            }
             *out=winner;return IFS_FS_OK;
         }
     }
@@ -1498,7 +1528,8 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
 {
     if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
     if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
-    if(variant<1||variant>18)return IFS_FS_UNSUPPORTED;
+    if(variant<1||variant>19)return IFS_FS_UNSUPPORTED;
+    if(variant==19&&!pdp_s5_option(h))return IFS_FS_UNSUPPORTED;
     /* Preserve existing 1..4 formatting selectors; 5..8 select 512-byte
      * blocks and 9..12 select 2048-byte blocks. Probe identity remains
      * the release/byte-order variant, with block size in volume info. */
@@ -1507,6 +1538,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     if(variant<=12){block=variant<=4?1024u:variant<=8?512u:2048u;
         variant=(variant-1u)%4u+1u;flavor=variant>=3?SYSV_R4:SYSV_R2;order=(variant-1u)%2;}
     else if(variant<=15){block=512;flavor=variant==15?SYSV_COHERENT:SYSV_V7;order=variant==13?0:2;}
+    else if(variant==19){block=512;flavor=SYSV_PDP_S5;order=2;}
     else if(extended){block=1024;flavor=SYSV_R4;order=0;}
     else{block=1024;flavor=SYSV_XENIX;order=variant-16u;}
     
@@ -1537,7 +1569,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
         zero(data,v.block);
         if(b==2){
             /* Inode 1 is the reserved bad-block inode; root is inode 2. */
-            p16(data,0100000u,v.be);p16(data+2,v.flavor==SYSV_V7?0:1,v.be);
+            p16(data,0100000u,v.be);p16(data+2,(v.flavor==SYSV_V7||v.flavor==SYSV_PDP_S5)?0:1,v.be);
             uint8_t *root=data+INODE;p16(root,0040755u,v.be);p16(root+2,2,v.be);
             p32(root+8,2*DIRENT,v.be);p24(root+12,v.first,v.be);
         }
