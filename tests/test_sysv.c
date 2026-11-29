@@ -252,6 +252,27 @@ int main(int argc,char **argv)
         assert(allocation->map(v,at,runs,4,&n)==IFS_FS_END&&!n&&freebytes==initial);
         assert(core->unmount(v)==0&&!allocs);
     }
+    /* Explicit pre-signature PDP System V must retain its own tail. */
+    if(hosted){
+        memset(disk,0,sizeof disk);sector=512;B=512;
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof h,
+          .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
+          .logical_sector_bytes=512,.physical_sector_bytes=512,.maximum_transfer_bytes=4096,
+          .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
+        assert(vol->format(&h,19,"PDP",0)==IFS_FS_UNSUPPORTED);
+        h.options_format_id="sysv";h.options_data="pdp-s5-stateless";h.options_bytes=16;
+        assert(!vol->format(&h,19,"PDP",0));
+        uint32_t variant=0;assert(!core->probe(&h,&variant)&&variant==16);
+        IfsFsVolumeInfoV2 info={.structure_bytes=sizeof info};void *v=NULL;
+        assert(!core->mount(&h,&v,&info)&&info.block_bytes==512);
+        assert(!core->create(v,"/proof",IFS_FS_ENTRY_FILE));
+        assert(!core->write(v,"/proof",0,"PDP",3));
+        assert(!core->unmount(v));
+        assert(!core->mount(&h,&v,&info));char buf[3];uint64_t errors=99;
+        assert(!core->read(v,"/proof",0,buf,3)&&!memcmp(buf,"PDP",3));
+        assert(!vol->check(v,0,&errors)&&!errors);
+        assert(!core->unmount(v)&&!allocs);
+    }
     /* Native SCO ES51K names: chained 0xffff slots followed by the inode. */
     if(hosted){
         memset(disk,0,sizeof disk);sector=512;B=1024;
