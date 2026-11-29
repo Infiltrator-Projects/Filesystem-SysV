@@ -432,6 +432,40 @@ int main(int argc,char **argv)
         memcpy(root+3*16+2,root+2*16+2,14);
         assert(core->mount(&h,&v,&i)==IFS_FS_CORRUPT&&!v&&!allocs);
     }
+    /* Independently damage a directory entry and nested dotdot record. */
+    if(hosted)for(big=0;big<2;big++){
+        sector=512;B=1024;memset(disk,0,sizeof disk);
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
+          .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
+          .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
+          .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
+        assert(vol->format(&h,3+big,"TREE",0)==0);
+        void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(core->create(v,"/tree",IFS_FS_ENTRY_DIRECTORY)==0);
+        assert(core->create(v,"/tree/nested",IFS_FS_ENTRY_DIRECTORY)==0);
+        assert(core->create(v,"/tree/nested/data",IFS_FS_ENTRY_FILE)==0);
+        assert(core->write(v,"/tree/nested/data",0,"PRESERVE",8)==0);
+        assert(core->unmount(v)==0&&!allocs);
+        unsigned root_block=2+(sizeof disk/B)/32;
+        uint8_t *ptr=disk+2*B+3*64+12;
+        unsigned nested_block=((unsigned)ptr[big?0:2]<<16)|((unsigned)ptr[1]<<8)|ptr[big?2:0];
+        assert(nested_block>root_block&&nested_block<sizeof disk/B);
+        assert(!memcmp(blk(root_block)+34,"tree",4));
+        memset(blk(root_block)+32,0,16);
+        p16(blk(nested_block)+16,2);
+        uint64_t repaired=0,errors=0;
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(vol->check(v,0,&errors)==IFS_FS_CORRUPT);
+        assert(vol->repair(v,0,&repaired)==0&&repaired>=3);
+        assert(vol->check(v,0,&errors)==0&&!errors);
+        assert(core->unmount(v)==0&&!allocs);
+        assert(core->mount(&h,&v,&i)==0&&v);
+        char out[8];
+        assert(core->read(v,"/#00003.00000/nested/data",0,out,8)==0&&!memcmp(out,"PRESERVE",8));
+        assert(vol->check(v,0,&errors)==0&&!errors);
+        assert(core->unmount(v)==0&&!allocs);
+    }
     /* AFS/EAFS native directory and data layout, with opaque bitmap.
      * These are namespace fixtures, not fabricated bitmap qualification. */
     if(hosted)for(unsigned extended=0;extended<2;extended++){
