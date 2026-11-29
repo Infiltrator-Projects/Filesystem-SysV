@@ -297,7 +297,7 @@ static int unique_name(Volume *v,const Tree *tree,NameSlot *table,size_t cap,
     table[i]=(NameSlot){offset+1,hash};
     return IFS_FS_OK;
 }
-static int check_namespace(Volume *v)
+static int namespace_graph(Volume *v,int repair_counts,uint16_t *counts)
 {
     size_t bytes=((size_t)v->inodes+1)*sizeof(Namespace);
     Namespace *ns=v->host.allocate(v->host.context,bytes);
@@ -341,7 +341,13 @@ static int check_namespace(Volume *v)
     }
     if(ns[2].dotdot!=2||ns[2].parent){rc=IFS_FS_CORRUPT;goto done;}
     for(uint32_t id=2;id<=v->inodes;id++){
-        if(ns[id].refs!=ns[id].links){rc=IFS_FS_CORRUPT;goto done;}
+        /* A reachable inode's positive link count can be reconstructed
+         * exactly. Orphans, zero-link live inodes, ambiguous names and
+         * directory cycles still require a distinct recovery procedure. */
+        if(ns[id].refs!=ns[id].links){
+            if(!repair_counts||!ns[id].refs||ns[id].refs>65535u||!ns[id].links){rc=IFS_FS_CORRUPT;goto done;}
+        }
+        if(counts)counts[id]=(uint16_t)ns[id].refs;
         if(id==2||(ns[id].mode&0170000u)!=0040000u)continue;
         if(!ns[id].parent||ns[id].parent!=ns[id].dotdot){rc=IFS_FS_CORRUPT;goto done;}
         uint32_t parent=id;
@@ -356,6 +362,7 @@ done:
     if(names)v->host.release(v->host.context,names);
     v->host.release(v->host.context,ns);return rc;
 }
+static int check_namespace(Volume *v){return namespace_graph(v,0,NULL);}
 static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocator_repair)
 {
     const Layout *l=&layouts[v->flavor];
@@ -391,7 +398,7 @@ static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocato
         zero(v->free_map,mapbytes);
         rc=scan_ownership(v,0);
         if(!rc)rc=root_check(v);
-        if(!rc)rc=check_namespace(v);
+        if(!rc)rc=namespace_graph(v,allow_allocator_repair,NULL);
         if(!rc){
             v->free_blocks=0;
             for(uint32_t b=v->first;b<v->blocks;b++)if(!(v->owned[b/8]&(1u<<(b%8)))){
@@ -513,7 +520,7 @@ static int mount_impl(const IfsFsHostRuntimeV2 *h,void **out,IfsFsVolumeInfoV2 *
     int rc=discover(h,&slots[i],!(h->capabilities&IFS_FS_HOST_READ_ONLY));if(rc)return rc;
     if(slots[i].recovery&&(h->capabilities&IFS_FS_HOST_READ_ONLY)){dispose(&slots[i]);return IFS_FS_UNSUPPORTED;}
     if(!(h->capabilities&IFS_FS_HOST_READ_ONLY)){
-        rc=scan_ownership(&slots[i],1);if(!rc)rc=check_namespace(&slots[i]);
+        rc=scan_ownership(&slots[i],1);if(!rc)rc=namespace_graph(&slots[i],slots[i].recovery,NULL);
         if(rc){dispose(&slots[i]);return rc;}
     }
     slots[i].token=++generation;*out=(void *)slots[i].token;info(&slots[i],o);return IFS_FS_OK;
@@ -1334,12 +1341,17 @@ static int repair_impl(void *handle,uint32_t flags,uint64_t *repairs)
     *repairs=0;Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
     if(v->host.capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
     if(!v->recovery){uint64_t errors;return check_impl(handle,0,&errors);}
-    int rc=scan_ownership(v,1);if(!rc)rc=check_namespace(v);if(rc)return rc;
+    int rc=scan_ownership(v,1);if(rc)return rc;
+    size_t bytes=((size_t)v->inodes+1)*sizeof(uint16_t);
+    uint16_t *counts=v->host.allocate(v->host.context,bytes);
+    if(!counts)return IFS_FS_NO_MEMORY;
+    zero(counts,bytes);
+    rc=namespace_graph(v,1,counts);if(rc)goto done;
     const Layout *l=&layouts[v->flavor];
-    uint8_t sb[1024];rc=rd(v,v->super_at,sb,l->bytes);if(rc)return rc;
+    uint8_t sb[1024];rc=rd(v,v->super_at,sb,l->bytes);if(rc)goto done;
     unsigned off=l->inodes,n=0,total=0;zero(sb+off,200);
     for(uint32_t id=3;id<=v->inodes;id++){
-        uint8_t raw[INODE];rc=rd(v,inode_at(v,id),raw,INODE);if(rc)return rc;
+        uint8_t raw[INODE];rc=rd(v,inode_at(v,id),raw,INODE);if(rc)goto done;
         if(!u16(raw,v->be)&&!u16(raw+2,v->be)){total++;if(n<100)p16(sb+off+2*n++,id,v->be);}
     }
     p16(sb+l->ninode,n,v->be);p16(sb+l->tinode,total,v->be);
@@ -1347,14 +1359,27 @@ static int repair_impl(void *handle,uint32_t flags,uint64_t *repairs)
     if(v->flavor<=SYSV_R4)p32(dirty+l->dirty,v->r4?SYSV_ACTIVE-u32(dirty+l->time,v->be):0,v->be);
     else dirty[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0:1);
     v->stale=1;rc=wr(v,v->super_at,dirty,l->bytes);if(!rc)rc=flush(v);
+    uint64_t corrected=0;
+    for(uint32_t id=2;!rc&&id<=v->inodes;id++){
+        if(!counts[id])continue;
+        uint8_t raw[INODE];rc=rd(v,inode_at(v,id),raw,INODE);if(rc)break;
+        if(u16(raw+2,v->be)!=counts[id]){
+            p16(raw+2,counts[id],v->be);
+            rc=wr(v,inode_at(v,id),raw,INODE);if(!rc)corrected++;
+        }
+    }
+    if(!rc)rc=flush(v);
+    if(!rc)rc=check_namespace(v);
     if(!rc)rc=build_free(v,sb);
     if(!rc)rc=flush(v);
     if(!rc){
-        if(v->flavor<=SYSV_R4)p32(sb+l->dirty,v->r4?UINT32_C(0x7c269d38)-u32(sb+l->time,v->be):UINT32_C(0xcb096f43),v->be);
+        if(v->flavor<=SYSV_R4)p32(sb+l->dirty,v->r4?SYSV_OK-u32(sb+l->time,v->be):SYSV_BAD,v->be);
         else sb[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0x46:0);
         rc=wr(v,v->super_at,sb,l->bytes);if(!rc)rc=flush(v);
     }
-    if(!rc){v->recovery=0;v->stale=0;v->revision++;*repairs=1;}
+    if(!rc){v->recovery=0;v->stale=0;v->revision++;*repairs=1+corrected;}
+done:
+    v->host.release(v->host.context,counts);
     return rc;
 }
 /* The classic inode stores three unsigned seconds-since-epoch values.
