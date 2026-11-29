@@ -134,6 +134,63 @@ static void variants(void){
     }
     puts("PASS: all 29 native selectors, sparse contents, directories, hardlinks and remount");
 }
+static void rename_replacement(void){
+    /* Exercise the shared staged namespace path across every selector.
+     * Destination hardlinks survive, last links release blocks, empty
+     * directories can be replaced, cycles and nonempty targets cannot. */
+    for(unsigned variant=1;variant<=29;variant++){
+        Media m=medium(variant%2?512:4096,variant);
+        IfsFsHostRuntimeV2 h=host(&m,0);OK(vol->format(&h,variant,NULL,0));
+        void *v=mount(&h);
+        OK(core->create(v,"/src",IFS_FS_ENTRY_DIRECTORY));
+        OK(core->create(v,"/dst",IFS_FS_ENTRY_DIRECTORY));
+        OK(core->create(v,"/src/a",IFS_FS_ENTRY_FILE));
+        OK(core->create(v,"/dst/b",IFS_FS_ENTRY_FILE));
+        OK(core->write(v,"/src/a",0,"SOURCE",6));
+        OK(core->write(v,"/dst/b",0,"VICTIM",6));
+        OK(meta->hardlink(v,"/dst/b","/keep"));
+        OK(core->rename(v,"/src/a","/dst/b"));
+        payload(v,"/dst/b",(const uint8_t*)"SOURCE",6);
+        payload(v,"/keep",(const uint8_t*)"VICTIM",6);
+        char name[256];IfsFsEntryV2 e={.structure_bytes=sizeof e,.name=name,.name_capacity=sizeof name};
+        assert(core->stat(v,"/src/a",&e)==IFS_FS_NOT_FOUND);
+        OK(meta->hardlink(v,"/dst/b","/same"));
+        OK(core->rename(v,"/same","/dst/b"));
+        payload(v,"/same",(const uint8_t*)"SOURCE",6);
+        OK(core->remove(v,"/same"));OK(core->remove(v,"/keep"));
+        OK(core->create(v,"/last",IFS_FS_ENTRY_FILE));
+        OK(core->write(v,"/last",0,"X",1));
+        IfsFsVolumeInfoV2 before={.structure_bytes=sizeof before},after={.structure_bytes=sizeof after};
+        OK(vol->query(v,&before));OK(core->rename(v,"/dst/b","/last"));OK(vol->query(v,&after));
+        assert(after.free_bytes==before.free_bytes+before.block_bytes);
+        payload(v,"/last",(const uint8_t*)"SOURCE",6);
+        OK(core->create(v,"/src/sub",IFS_FS_ENTRY_DIRECTORY));
+        OK(core->create(v,"/src/sub/f",IFS_FS_ENTRY_FILE));
+        OK(core->create(v,"/dst/empty",IFS_FS_ENTRY_DIRECTORY));
+        OK(core->rename(v,"/src/sub","/dst/empty"));
+        OK(core->stat(v,"/dst/empty/f",&e));
+        OK(core->create(v,"/other",IFS_FS_ENTRY_DIRECTORY));
+        assert(core->rename(v,"/other","/dst/empty")==IFS_FS_ACCESS);
+        assert(core->rename(v,"/last","/other")==IFS_FS_INVALID);
+        assert(core->rename(v,"/dst","/dst/empty/cycle")==IFS_FS_INVALID);
+        OK(core->create(v,"/empty2",IFS_FS_ENTRY_DIRECTORY));
+        OK(core->rename(v,"/other","/empty2"));
+        assert(core->stat(v,"/other",&e)==IFS_FS_NOT_FOUND);
+        if(variant==18||(variant>=23&&variant<=27)||variant==29){
+            const char *a="/a-very-long-source-name",*b="/a-distinct-long-destination-name";
+            OK(core->create(v,a,IFS_FS_ENTRY_FILE));OK(core->write(v,a,0,"L",1));
+            OK(core->create(v,b,IFS_FS_ENTRY_FILE));OK(core->rename(v,a,b));
+            payload(v,b,(const uint8_t*)"L",1);
+            assert(core->stat(v,a,&e)==IFS_FS_NOT_FOUND);
+            OK(core->remove(v,b));
+        }
+        check(v);OK(core->unmount(v));v=mount(&h);check(v);
+        payload(v,"/last",(const uint8_t*)"SOURCE",6);
+        OK(core->stat(v,"/dst/empty/f",&e));
+        finish(&m,v);
+    }
+    puts("PASS: native POSIX rename replacement across all 29 selectors");
+}
 static void sparse_tree(void){
     Media m=medium(512,3);IfsFsHostRuntimeV2 h=host(&m,0);OK(vol->format(&h,3,NULL,0));void *v=mount(&h);
     OK(core->create(v,"/sparse",IFS_FS_ENTRY_FILE));
@@ -228,7 +285,7 @@ int main(int argc,char **argv){
     meta=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_METADATA);alloc=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_ALLOCATION);
     defrag=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_DEFRAG);assert(core&&vol&&meta&&alloc&&defrag);
     if(!strcmp(argv[2],"--firmware"))firmware_reader();
-    else if(!strcmp(argv[2],"--check")){assert(core->write);variants();sparse_tree();metrics(1);maintenance();}
+    else if(!strcmp(argv[2],"--check")){assert(core->write);variants();rename_replacement();sparse_tree();metrics(1);maintenance();}
     else if(!strcmp(argv[2],"--metrics"))metrics(0);
     else if(!strcmp(argv[2],"--stress")){
         for(unsigned i=0;i<4;i++){Media m=medium(i%2?4096:512,3);IfsFsHostRuntimeV2 h=host(&m,0);OK(vol->format(&h,3,NULL,0));model(&m,50000,0xa921f35u+17*i);}

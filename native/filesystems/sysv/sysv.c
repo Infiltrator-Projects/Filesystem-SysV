@@ -1343,6 +1343,29 @@ static int create_node(void *handle,const char *path,uint32_t type,const char *t
     }
     tx_end(&t);return rc;
 }
+/* Drop exactly one namespace reference in the staged transaction.
+ * For directories the caller must establish emptiness before staging.
+ * The parent link count and the victim allocation are changed together
+ * with the directory slot; no independent remove transaction is used. */
+static int tx_drop_reference(Tx *t,const Node *node,uint8_t *parent)
+{
+    Volume *v=t->v;uint8_t *raw;
+    int rc=tx_raw_inode(t,node->id,&raw);if(rc)return rc;
+    uint32_t links=u16(raw+2,v->be);
+    int directory=node->type==IFS_FS_ENTRY_DIRECTORY;
+    if(!links||(directory&&links!=2))return IFS_FS_CORRUPT;
+    if(directory||links==1){
+        if(node->type<IFS_FS_ENTRY_CHAR_DEVICE){rc=tx_resize(t,raw,0);if(rc)return rc;}
+        zero(raw,INODE);
+        if(directory){
+            uint32_t n=u16(parent+2,v->be);
+            if(n<3)return IFS_FS_CORRUPT;
+            p16(parent+2,n-1,v->be);
+        }
+        return IFS_FS_OK;
+    }
+    p16(raw+2,links-1,v->be);return touch(v,raw,4);
+}
 static int remove_impl(void *handle,const char *path)
 {
     Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
@@ -1356,20 +1379,11 @@ static int remove_impl(void *handle,const char *path)
         if(rc!=IFS_FS_END)return rc==IFS_FS_OK?IFS_FS_ACCESS:rc;
     }
     Tx t;rc=tx_begin(v,&t);if(rc){tx_end(&t);return rc;}
-    uint8_t *raw,*dir;rc=tx_raw_inode(&t,id,&raw);if(!rc)rc=tx_raw_inode(&t,parent.node.id,&dir);
-    if(!rc){
-        uint32_t links=u16(raw+2,v->be);
-        if(!links||(directory&&links!=2))rc=IFS_FS_CORRUPT;
-        else if(directory||links==1){
-            if(e.node.type<IFS_FS_ENTRY_CHAR_DEVICE)rc=tx_resize(&t,raw,0);
-            if(!rc)zero(raw,INODE);
-            if(!rc&&directory){uint32_t n=u16(dir+2,v->be);if(n<3)rc=IFS_FS_CORRUPT;else p16(dir+2,n-1,v->be);}
-        }else p16(raw+2,links-1,v->be);
-        if(!rc)rc=tx_dent(&t,dir,at,0,NULL,len);
-        if(!rc&&u16(raw,v->be))rc=touch(v,raw,4);
-        if(!rc)rc=touch(v,dir,6);
-        if(!rc)rc=tx_commit(&t);
-    }
+    uint8_t *dir;rc=tx_raw_inode(&t,parent.node.id,&dir);
+    if(!rc)rc=tx_drop_reference(&t,&e.node,dir);
+    if(!rc)rc=tx_dent(&t,dir,at,0,NULL,len);
+    if(!rc)rc=touch(v,dir,6);
+    if(!rc)rc=tx_commit(&t);
     tx_end(&t);return rc;
 }
 static int rename_impl(void *handle,const char *oldpath,const char *newpath)
@@ -1380,8 +1394,18 @@ static int rename_impl(void *handle,const char *oldpath,const char *newpath)
     rc=parent_path(v,newpath,&dst,&name,&len);if(rc)return rc;
     rc=dir_slot(v,&src.node,old,olen,&a,&id);if(rc)return rc;if(!id)return IFS_FS_NOT_FOUND;
     rc=dir_slot(v,&dst.node,name,len,&b,&other);if(rc)return rc;
-    if(other)return other==id?IFS_FS_OK:IFS_FS_EXISTS;
-    Node node;rc=inode(v,id,&node);if(rc)return rc;
+    if(other==id)return IFS_FS_OK;
+    Node node,victim={0};rc=inode(v,id,&node);if(rc)return rc;
+    if(other){
+        rc=inode(v,other,&victim);if(rc)return rc;
+        if((node.type==IFS_FS_ENTRY_DIRECTORY)!=(victim.type==IFS_FS_ENTRY_DIRECTORY))
+            return IFS_FS_INVALID;
+        if(victim.type==IFS_FS_ENTRY_DIRECTORY){
+            Entry child_entry;
+            rc=child(v,&victim,NULL,0,0,&child_entry);
+            if(rc!=IFS_FS_END)return rc==IFS_FS_OK?IFS_FS_ACCESS:rc;
+        }
+    }
     if(node.type==IFS_FS_ENTRY_DIRECTORY&&src.node.id!=dst.node.id){
         /* Follow actual parent entries; a cycle must not be introduced. */
         uint32_t current=dst.node.id;
@@ -1397,7 +1421,11 @@ static int rename_impl(void *handle,const char *oldpath,const char *newpath)
     }
     Tx t;rc=tx_begin(v,&t);if(rc){tx_end(&t);return rc;}
     uint8_t *s,*d;rc=tx_raw_inode(&t,src.node.id,&s);if(!rc)rc=tx_raw_inode(&t,dst.node.id,&d);
-    if(!rc&&src.node.id==dst.node.id&&name_slots(len)<=name_slots(olen)){
+    if(!rc&&other)rc=tx_drop_reference(&t,&victim,d);
+    /* Replacement must use the destination's existing slot, including
+     * all continuation entries. Only an absent destination may reuse
+     * the source's slot for a shorter same-directory name. */
+    if(!rc&&!other&&src.node.id==dst.node.id&&name_slots(len)<=name_slots(olen)){
         rc=tx_dent(&t,s,a,0,NULL,olen);if(!rc)rc=tx_dent(&t,s,a,id,name,len);
     }else if(!rc){
         rc=tx_dent(&t,d,b,id,name,len);if(!rc)rc=tx_dent(&t,s,a,0,NULL,olen);
