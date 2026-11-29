@@ -7,6 +7,7 @@
 #include <string.h>
 enum {N=256,MAX=N*2048};
 static uint8_t disk[MAX],saved[MAX];static unsigned big,B,sector,allocs,fail;
+static int fail_write_after=-1;
 static void p16(uint8_t *p,uint32_t n){p[big?0:1]=n>>8;p[big?1:0]=n;}
 static void p32(uint8_t *p,uint32_t n){p16(p+(big?0:2),n>>16);p16(p+(big?2:0),n);}
 static void p24(uint8_t *p,uint32_t n){p[big?0:2]=n>>16;p[1]=n>>8;p[big?2:0]=n;}
@@ -46,7 +47,10 @@ static void fixture(unsigned r4)
 static int rd(void *c,uint64_t off,void *out,uint32_t n)
 {(void)c;if(fail||off>sizeof disk||n>sizeof disk-off||off%sector||n%sector)return -1;memcpy(out,disk+off,n);return 0;}
 static int wr(void *c,uint64_t off,const void *in,uint32_t n)
-{(void)c;if(fail||off>sizeof disk||n>sizeof disk-off||off%sector||n%sector)return -1;memcpy(disk+off,in,n);return 0;}
+{(void)c;if(fail||off>sizeof disk||n>sizeof disk-off||off%sector||n%sector)return -1;
+ if(fail_write_after==0)return -1;
+ if(fail_write_after>0)fail_write_after--;
+ memcpy(disk+off,in,n);return 0;}
 static int flush(void *c){(void)c;return fail?-1:0;}
 static void *alloc(void *c,size_t n){(void)c;void *p=malloc(n);if(p)++allocs;return p;}
 static void drop(void *c,void *p){(void)c;if(p){assert(allocs);--allocs;free(p);}}
@@ -177,6 +181,20 @@ int main(int argc,char **argv)
         assert(core->unmount(v)==0&&!allocs);
         assert(core->mount(&h,&v,&i)==0&&v);
         assert(vol->label(v,label,sizeof(label),&labelbytes)==0&&!strcmp(label,"MUTATE"));
+        assert(core->read(v,"/moved",0,out,1027)==0&&!memcmp(out,data,1027));
+        /* Interrupt immediately after durable dirty publication. No
+         * committed inode or data changes are yet visible. A new mount
+         * must reconstruct ownership and require explicit repair. */
+        fail_write_after=1;
+        assert(core->write(v,"/moved",0,"X",1)==IFS_FS_IO_ERROR);
+        fail_write_after=-1;
+        assert(core->unmount(v)==0&&!allocs);
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(vol->check(v,0,&errors)==IFS_FS_CORRUPT&&errors==1);
+        assert(core->write(v,"/moved",0,"X",1)==IFS_FS_BUSY);
+        uint64_t repairs=0;
+        assert(vol->repair(v,0,&repairs)==0&&repairs==1);
+        assert(vol->check(v,0,&errors)==0&&!errors);
         assert(core->read(v,"/moved",0,out,1027)==0&&!memcmp(out,data,1027));
         assert(core->remove(v,"/moved")==0);
         assert(vol->check(v,0,&errors)==0&&!errors);
