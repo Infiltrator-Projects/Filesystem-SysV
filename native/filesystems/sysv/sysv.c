@@ -20,7 +20,7 @@ typedef struct {
     uint32_t block,blocks,inodes,first,free_blocks,variant;
     unsigned be,r4;
     uint8_t *free_map,*owned;
-    unsigned stale;
+    unsigned stale,recovery;
     uint64_t revision;
     void *plan;
     char label[7];
@@ -281,17 +281,37 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
     /* Use actual clean-state invariants rather than a timestamp guess.
      * Reject dirty or ambiguous images; this reader cannot replay them. */
     int r2=state==UINT32_C(0xcb096f43),r4=state==UINT32_C(0x7c269d38)-u32(sb+420,v.be);
-    if(r2==r4)return IFS_FS_UNSUPPORTED;
+    if(r2==r4){
+        /* Zero is our durable in-progress state. The canonical R2/R4
+         * time convention selects a layout only for explicit recovery;
+         * verify every inode and directory before trusting that choice. */
+        if(state!=0||r2)return IFS_FS_UNSUPPORTED;
+        v.recovery=1;r4=u32(sb+420,v.be)>=315532800u;
+    }
     v.r4=(unsigned)r4;v.variant=(r4?3u:1u)+v.be;
     v.blocks=u32(sb+(r4?4:2),v.be);v.free_blocks=u32(sb+(r4?432:426),v.be);
     if(v.blocks>MAX_ZONES||v.first<=2||v.first>=v.blocks||
-       v.blocks>h->volume_bytes/v.block||v.free_blocks>v.blocks-v.first)
+       v.blocks>h->volume_bytes/v.block||(!v.recovery&&v.free_blocks>v.blocks-v.first))
         return IFS_FS_CORRUPT;
     uint64_t inodes=(uint64_t)(v.first-2)*v.block/INODE;
-    if(inodes>65535||inodes<2||u16(sb+(r4?436:430),v.be)>inodes||
-       u16(sb+(r4?212:208),v.be)>100)return IFS_FS_CORRUPT;
+    if(inodes>65535||inodes<2||(!v.recovery&&(u16(sb+(r4?436:430),v.be)>inodes||
+       u16(sb+(r4?212:208),v.be)>100)))return IFS_FS_CORRUPT;
     v.inodes=(uint32_t)inodes;copy(v.label,sb+(r4?440:432),6);
-    rc=load_free(&v,sb);if(!rc)rc=root_check(&v);
+    if(v.recovery){
+        size_t mapbytes=(v.blocks+7u)/8;
+        v.free_map=v.host.allocate(v.host.context,mapbytes);
+        if(!v.free_map){dispose(&v);return IFS_FS_NO_MEMORY;}
+        zero(v.free_map,mapbytes);
+        rc=scan_ownership(&v,0);
+        if(!rc)rc=root_check(&v);
+        if(!rc)rc=check_namespace(&v);
+        if(!rc){
+            v.free_blocks=0;
+            for(uint32_t b=v.first;b<v.blocks;b++)if(!(v.owned[b/8]&(1u<<(b%8)))){
+                v.free_map[b/8]|=(uint8_t)(1u<<(b%8));v.free_blocks++;
+            }
+        }
+    }else{rc=load_free(&v,sb);if(!rc)rc=root_check(&v);}
     if(rc){dispose(&v);return rc;}
     *out=v;return IFS_FS_OK;
 }
@@ -312,6 +332,7 @@ static int mount_impl(const IfsFsHostRuntimeV2 *h,void **out,IfsFsVolumeInfoV2 *
     unsigned i=0;while(i<SLOTS&&slots[i].token)++i;
     if(i==SLOTS||generation==UINTPTR_MAX)return IFS_FS_BUSY;
     int rc=discover(h,&slots[i]);if(rc)return rc;
+    if(slots[i].recovery&&(h->capabilities&IFS_FS_HOST_READ_ONLY)){dispose(&slots[i]);return IFS_FS_UNSUPPORTED;}
     if(!(h->capabilities&IFS_FS_HOST_READ_ONLY)){
         rc=scan_ownership(&slots[i],1);if(!rc)rc=check_namespace(&slots[i]);
         if(rc){dispose(&slots[i]);return rc;}
@@ -407,7 +428,8 @@ static int label_impl(void *p,char *out,uint32_t cap,uint32_t *n)
 static int check_impl(void *p,uint32_t flags,uint64_t *errors)
 {
     Volume *v=mounted(p);if(!v||!errors||flags)return IFS_FS_INVALID;
-    *errors=0;int rc=scan_ownership(v,1);if(!rc)rc=check_namespace(v);
+    *errors=0;if(v->recovery){*errors=1;return IFS_FS_CORRUPT;}
+    int rc=scan_ownership(v,1);if(!rc)rc=check_namespace(v);
     if(rc==IFS_FS_CORRUPT)*errors=1;
     return rc;
 }
@@ -504,6 +526,7 @@ static int tx_begin(Volume *v,Tx *t)
     zero(t,sizeof(*t));t->v=v;
     if(!v)return IFS_FS_INVALID;
     if(v->host.capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
+    if(v->recovery)return IFS_FS_BUSY;
     int rc=scan_ownership(v,1);if(!rc)rc=check_namespace(v);if(rc)return rc;
     rc=rd(v,512,t->sb,512);if(rc)return rc;
     size_t n=(v->blocks+7u)/8;t->free=v->host.allocate(v->host.context,n);
@@ -945,6 +968,31 @@ static void release_plan(void *handle,void *plan)
     }
     leave(IFS_FS_OK);
 }
+/* Explicit repair only: recover a complete, internally consistent inode
+ * and namespace graph after an interrupted allocator publication. Never
+ * choose a winner for duplicate blocks, orphaned names or broken links. */
+static int repair_impl(void *handle,uint32_t flags,uint64_t *repairs)
+{
+    if(!repairs||flags)return IFS_FS_INVALID;
+    *repairs=0;Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
+    if(v->host.capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
+    if(!v->recovery){uint64_t errors;return check_impl(handle,0,&errors);}
+    int rc=scan_ownership(v,1);if(!rc)rc=check_namespace(v);if(rc)return rc;
+    uint8_t sb[512];rc=rd(v,512,sb,512);if(rc)return rc;
+    unsigned off=v->r4?216:210,n=0,total=0;zero(sb+off,200);
+    for(uint32_t id=3;id<=v->inodes;id++){
+        uint8_t raw[INODE];rc=rd(v,inode_at(v,id),raw,INODE);if(rc)return rc;
+        if(!u16(raw,v->be)&&!u16(raw+2,v->be)){total++;if(n<100)p16(sb+off+2*n++,id,v->be);}
+    }
+    p16(sb+(v->r4?212:208),n,v->be);p16(sb+(v->r4?436:430),total,v->be);
+    v->stale=1;rc=build_free(v,sb);if(!rc)rc=flush(v);
+    if(!rc){
+        p32(sb+500,v->r4?UINT32_C(0x7c269d38)-u32(sb+420,v->be):UINT32_C(0xcb096f43),v->be);
+        rc=wr(v,512,sb,512);if(!rc)rc=flush(v);
+    }
+    if(!rc){v->recovery=0;v->stale=0;v->revision++;*repairs=1;}
+    return rc;
+}
 static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *label,uint32_t flags)
 {
     if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
@@ -1037,6 +1085,7 @@ WRAP(symlink_path,(void *p,const char *s,const char *t),symlink_impl(p,s,t))
 WRAP(hardlink_path,(void *p,const char *s,const char *t),hardlink_impl(p,s,t))
 WRAP(set_label,(void *p,const char *s),set_label_impl(p,s))
 WRAP(sync_volume,(void *p),sync_impl(p))
+WRAP(repair_volume,(void *p,uint32_t f,uint64_t *n),repair_impl(p,f,n))
 WRAP(plan_file,(void *p,const char *s,uint32_t pol,void **o),plan_impl(p,s,pol,o))
 WRAP(execute,(void *p,void *pl,uint64_t *m),execute_impl(p,pl,m))
 WRAP(verify,(void *p,void *pl),verify_impl(p,pl))
@@ -1054,21 +1103,21 @@ static const IfsFsCoreOpsV2 core={
  };
 static const IfsFsVolumeOpsV2 volume={.header={2,sizeof(volume),IFS_FS_GROUP_VOLUME,0,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET|IFS_FS_VOLUME_CHECK
 #ifndef IFS_BOOT_FIRMWARE
- |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_SYNC|IFS_FS_VOLUME_LABEL_SET
+ |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_SYNC|IFS_FS_VOLUME_LABEL_SET|IFS_FS_VOLUME_REPAIR
 #endif
  },.query=query,.label=label_path,.check=check
 #ifndef IFS_BOOT_FIRMWARE
- ,.format=format,.sync=sync_volume,.set_label=set_label
+ ,.format=format,.sync=sync_volume,.set_label=set_label,.repair=repair_volume
 #endif
  };
 static const IfsFsAllocationOpsV2 allocation_ops={.header={2,sizeof(allocation_ops),IFS_FS_GROUP_ALLOCATION,0,IFS_FS_ALLOCATION_MAP},.map=allocation};
 static const IfsFsDefragOpsV2 defrag_ops={.header={2,sizeof(defrag_ops),IFS_FS_GROUP_DEFRAG,0,IFS_FS_DEFRAG_MAP
 #ifndef IFS_BOOT_FIRMWARE
- |IFS_FS_DEFRAG_PLAN|IFS_FS_DEFRAG_EXECUTE|IFS_FS_DEFRAG_VERIFY
+ |IFS_FS_DEFRAG_PLAN|IFS_FS_DEFRAG_EXECUTE|IFS_FS_DEFRAG_VERIFY|IFS_FS_DEFRAG_RECOVER
 #endif
  },.map=map
 #ifndef IFS_BOOT_FIRMWARE
- ,.plan=plan_file,.execute=execute,.verify=verify,.release_plan=release_plan
+ ,.plan=plan_file,.execute=execute,.verify=verify,.release_plan=release_plan,.recover=repair_volume
 #endif
  };
 static const IfsFsMetadataOpsV2 meta={.header={2,sizeof(meta),IFS_FS_GROUP_METADATA,0,IFS_FS_META_GET_MODE|IFS_FS_META_READLINK
