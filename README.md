@@ -11,3 +11,5 @@ Independent V7 PDP media exchange is tested bidirectionally against the original
 Scope limits: AFS/EAFS native namespace and file reading are implemented, but their proprietary bitmap allocation is not decoded; writable mounts, allocation repair and defragmentation are refused and unverified ranges are unknown. ISC long-name layouts, other Xenix block layouts, independent historical media qualification for remaining profiles, recovery of ambiguous directory damage, and physical BOOT qualification remain outstanding. Refer to exact-revision CI.
 
 [Manual](docs/SysV.pdf) · [Technical reference](docs/SysV-TECHNICAL-REFERENCE.md) · [Migration status](MIGRATION_STATUS.md)
+
+Development profile: selector 20 / probe 17 implements the big-endian 512-byte Tandy 68000 Xenix 3.x System III-derived superblock, following the historical header comparison at https://github.com/jaylogue/retro-fuse/wiki/Xenix-Filesystem-Comparison . The full native mutation suite exercises it; independent archived Tandy media qualification remains required. Other early Xenix variants are not implied.

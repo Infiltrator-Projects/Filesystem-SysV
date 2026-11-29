@@ -118,8 +118,8 @@ int main(int argc,char **argv)
         assert(!memcmp(disk,saved,sizeof disk));
       }
     }
-    if(hosted)for(unsigned variant=1;variant<=17;variant++)for(sector=512;sector<=4096;sector*=8){
-        memset(disk,0,sizeof(disk));B=variant<=4?1024:variant<=8?512:variant<=12?2048:variant<=15?512:1024;
+    if(hosted)for(unsigned variant=1;variant<=20;variant=variant==17?20:variant+1)for(sector=512;sector<=4096;sector*=8){
+        memset(disk,0,sizeof(disk));B=variant<=4?1024:variant<=8?512:variant<=12?2048:variant<=15||variant==20?512:1024;
         IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
           .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
           .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
@@ -127,7 +127,13 @@ int main(int argc,char **argv)
         const char *initial_label=variant==15?"noname":"NATIVE";
         const char *new_label=variant==15?"xxxxx ":"MUTATE";
         assert(vol->format(&h,variant,initial_label,0)==0);
-        uint32_t detected=0;assert(core->probe(&h,&detected)==0&&detected==(variant<=12?(variant-1)%4+1:variant-8));
+        if(variant==20){
+            const uint8_t *sb=disk+512;
+            const uint8_t signature[]={0,0x2b,0x55,0x44,0,0,0,1};
+            assert(!memcmp(sb+496,signature,sizeof signature)&&sb[444]==0x46);
+            assert(!memcmp(sb+432,"NATIVE",6));
+        }
+        uint32_t detected=0;assert(core->probe(&h,&detected)==0&&detected==(variant==20?17:variant<=12?(variant-1)%4+1:variant-8));
         void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
         assert(core->mount(&h,&v,&i)==0&&v&&i.block_bytes==B);
         uint64_t initial=i.free_bytes,errors=99;

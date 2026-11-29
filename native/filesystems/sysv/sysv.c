@@ -19,7 +19,7 @@ enum { MAX_BLOCK=2048,INODE=64,DIRENT=16,SHORT_NAME=14,MAX_NAME=255,SLOTS=8,
 #define SYSV_BAD UINT32_C(0xcb096f43)
 #define SYSV_BAD_BLOCK UINT32_C(0xbadbc14b)
 #define SYSV_OK UINT32_C(0x7c269d38)
-enum {SYSV_R2,SYSV_R4,SYSV_XENIX,SYSV_COHERENT,SYSV_V7,SYSV_PDP_S5};
+enum {SYSV_R2,SYSV_R4,SYSV_XENIX,SYSV_COHERENT,SYSV_V7,SYSV_PDP_S5,SYSV_XENIX_TANDY};
 typedef struct {unsigned fsize,nfree,free,ninode,inodes,time,tfree,tinode,label,cache,chunk,dirty,bytes;} Layout;
 /* Native offsets derived from the packed historical superblock layouts.
  * R4 aligns the 32-bit fields to four bytes; the other formats use two.
@@ -31,7 +31,11 @@ static const Layout layouts[]={
  {2,6,8,264,266,470,474,478,484,64,2,468,512},
  {2,6,8,208,210,414,418,422,428,50,2,412,512},
  /* Pre-signature PDP System V: s_dinfo[4] precedes free totals. */
- {2,6,8,208,210,414,426,430,432,50,2,412,512}
+ {2,6,8,208,210,414,426,430,432,50,2,412,512},
+ /* Tandy 68000 Xenix 3.x: 512-byte blocks, 50 cached zones,
+  * free totals before device info, clean byte after the pack name.
+  * Historical filsys layout: retro-fuse Xenix Filesystem Comparison. */
+ {2,6,8,208,210,414,418,422,432,50,2,444,512}
 };
 typedef struct {uint64_t bytes;uint32_t ptr[13];uint32_t type;} Tree;
 typedef struct {Tree tree;uint32_t id,mode,uid,gid,type;} Node;
@@ -74,6 +78,12 @@ static void dispose(Volume *v)
 static unsigned name_limit(const Volume *v){return v->extended?MAX_NAME:SHORT_NAME;}
 static int signed_super(const uint8_t *sb,unsigned be)
 {uint32_t m=u32(sb+504,be);return m==MAGIC||m==SCO_EXT_MAGIC;}
+static int tandy_super(const uint8_t *sb)
+{return u32(sb+496,1)==XENIX_MAGIC&&u32(sb+500,1)==1;}
+#ifndef IFS_BOOT_FIRMWARE
+static int xenix_clean_byte(unsigned flavor)
+{return flavor==SYSV_XENIX||flavor==SYSV_XENIX_TANDY;}
+#endif
 static int tree_valid(const Volume *v,const Tree *t)
 {
     uint64_t fan=v->block/4,cap=10+fan+fan*fan+fan*fan*fan;
@@ -473,7 +483,7 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out,int allow_allocator_
     }
     /* Historical System V floppy/track offsets: scan only documented
      * placements and require an unambiguous signed superblock. */
-    if(!signed_super(sb,0)&&!signed_super(sb,1)){
+    if(!signed_super(sb,0)&&!signed_super(sb,1)&&!tandy_super(sb)){
         static const uint32_t prefixes[]={9u*1024u,15u*1024u,18u*1024u};
         uint8_t candidate[512];unsigned matches=0;
         for(unsigned i=0;i<3;i++){
@@ -512,6 +522,10 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out,int allow_allocator_
         v.r4=(unsigned)r4;v.flavor=r4?SYSV_R4:SYSV_R2;
         v.variant=v.bitmap_unknown?(v.extended?14u:12u)+v.be:v.extended?10u+v.be:(r4?3u:1u)+v.be;
         rc=load_layout(&v,sb,v.prefix!=0,allow_allocator_repair);
+    }else if(tandy_super(sb)){
+        v.be=1;v.block=512;v.flavor=SYSV_XENIX_TANDY;v.variant=17;
+        v.recovery=sb[layouts[v.flavor].dirty]!=0x46;
+        rc=load_layout(&v,sb,1,allow_allocator_repair);
     }else if((same(sb+484,"noname",6)||same(sb+484,"xxxxx ",6))&&
              (same(sb+490,"nopack",6)||same(sb+490,"xxxxx\n",6))){
         v.flavor=SYSV_COHERENT;v.be=2;v.block=512;v.variant=7;
@@ -953,7 +967,7 @@ static int tx_commit(Tx *t)
     }
     uint8_t dirty[1024];int rc=rd(v,v->super_at,dirty,l->bytes);if(rc)return rc;
     if(v->flavor<=SYSV_R4)p32(dirty+l->dirty,v->r4?SYSV_ACTIVE:0,v->be);
-    else dirty[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0:1);
+    else dirty[l->dirty]=(uint8_t)(xenix_clean_byte(v->flavor)?0:1);
     v->stale=1;
     rc=wr(v,v->super_at,dirty,l->bytes);if(!rc)rc=flush(v);if(rc)return rc;
     /* Newly allocated data must be durable before existing pointers
@@ -1444,7 +1458,7 @@ static int repair_impl(void *handle,uint32_t flags,uint64_t *repairs)
     /* The transaction reads a dirty or damaged original superblock.
      * Its staged final image must carry the original format's clean state. */
     if(v->flavor<=SYSV_R4)p32(t.sb+l->dirty,v->r4?SYSV_OK-u32(t.sb+l->time,v->be):SYSV_BAD,v->be);
-    else t.sb[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0x46:0);
+    else t.sb[l->dirty]=(uint8_t)(xenix_clean_byte(v->flavor)?0x46:0);
     uint64_t corrected=0;
     for(uint32_t id=2;!rc&&id<=v->inodes;id++){
         if(cancel(v)){rc=IFS_FS_BUSY;break;}
@@ -1557,7 +1571,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
 {
     if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
     if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
-    if(variant<1||variant>19)return IFS_FS_UNSUPPORTED;
+    if(variant<1||variant>20)return IFS_FS_UNSUPPORTED;
     if(variant==19&&!pdp_s5_option(h))return IFS_FS_UNSUPPORTED;
     /* Preserve existing 1..4 formatting selectors; 5..8 select 512-byte
      * blocks and 9..12 select 2048-byte blocks. Probe identity remains
@@ -1568,6 +1582,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
         variant=(variant-1u)%4u+1u;flavor=variant>=3?SYSV_R4:SYSV_R2;order=(variant-1u)%2;}
     else if(variant<=15){block=512;flavor=variant==15?SYSV_COHERENT:SYSV_V7;order=variant==13?0:2;}
     else if(variant==19){block=512;flavor=SYSV_PDP_S5;order=2;}
+    else if(variant==20){block=512;flavor=SYSV_XENIX_TANDY;order=1;}
     else if(extended){block=1024;flavor=SYSV_R4;order=0;}
     else{block=1024;flavor=SYSV_XENIX;order=variant-16u;}
     
@@ -1625,6 +1640,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
             p32(sb+l->dirty,v.r4?UINT32_C(0x7c269d38)-now:UINT32_C(0xcb096f43),v.be);
             p32(sb+504,extended?SCO_EXT_MAGIC:MAGIC,v.be);p32(sb+508,block==512?1:block==1024?2:3,v.be);
         }else if(flavor==SYSV_XENIX){sb[l->dirty]=0x46;p32(sb+1016,XENIX_MAGIC,v.be);p32(sb+1020,2,v.be);}
+        else if(flavor==SYSV_XENIX_TANDY){sb[l->dirty]=0x46;p32(sb+496,XENIX_MAGIC,v.be);p32(sb+500,1,v.be);}
         rc=wr(&v,v.super_at,sb,l->bytes);if(!rc)rc=flush(&v);
     }
     dispose(&v);return rc;

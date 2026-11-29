@@ -5,3 +5,5 @@ Implemented System V R2/R4 with both byte orders and all three block sizes, nati
 Original archived PDP System V and Xenix 1KiB media pass native read/write/remount tests. Pre-signature PDP System V preserves the native superblock device-information fields using explicitly selected Common V2 options for mutation. AFS/EAFS reads are supported with unknown allocation ranges; writes remain refused. The bitmap allocator, ISC long names, additional Xenix layouts, ambiguous structural repair, other original media profiles and physical BOOT remain unqualified. This is not a claim of full historical-family completion.
 
 Development source implements recovery of disconnected acyclic directory subtrees and independently provable parent references. New corruption fixtures require exact-revision CI qualification; ambiguous cycles and multiple parents remain refused.
+
+Development selector 20 / probe 17 adds the distinct Tandy 68000 Xenix 3.x 512-byte big-endian layout, including its 50-entry allocator and clean-state byte. Native CI and independently archived Tandy media qualification are distinct requirements.
