@@ -17,3 +17,5 @@ Native single-map unlogged AFS/EAFS 1KiB LE allocation, formatting, mutation and
 Single-list multi-map bitmap reading, formatting, mutation and repair implemented with strict ownership validation and structural corruption fixtures, using selectors 28/29. Original multi-map media qualification remains outstanding. Multi-list and logged layouts remain outside the writable profile.
 
 Multi-list native allocation/formatting/repair implementation added for the bounded pointer-array interpretation, with 24-bit geometry and constant-time reserved-map accounting. Original multi-list media qualification remains outstanding.
+
+Documented SCO cluster sizes 1/2/4/8/16 supported on read and native formatting; locality-aware allocation implemented, with invalid option rejection before writes.

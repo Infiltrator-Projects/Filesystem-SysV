@@ -998,18 +998,44 @@ static int tx_raw_inode(Tx *t,uint32_t id,uint8_t **raw)
     int rc=tx_get(t,(uint32_t)(at/v->block),&p);if(!rc)*raw=p+at%v->block;return rc;
 }
 static int tx_is_free(Tx *t,uint32_t b){return t->free[b/8]&(1u<<(b%8));}
-static int tx_allocate(Tx *t,uint32_t *out)
+static int tx_allocate_range(Tx *t,uint32_t first,uint32_t end,uint32_t *out)
 {
     Volume *v=t->v;
-    for(uint32_t b=v->first;b<v->blocks;b++)if(tx_is_free(t,b)){
+    for(uint32_t b=first;b<end;b++)if(tx_is_free(t,b)){
+        if(bitmap_reserved(v,b))return IFS_FS_CORRUPT;
         uint8_t *p;int rc=tx_get(t,b,&p);if(rc)return rc;
         zero(p,v->block);t->free[b/8]&=(uint8_t)~(1u<<(b%8));*out=b;return IFS_FS_OK;
     }
     return IFS_FS_NO_SPACE;
 }
+static int tx_allocate(Tx *t,uint32_t *out)
+{return tx_allocate_range(t,t->v->first,t->v->blocks,out);}
+/* SCO mkfs(ADM) documents allocation clusters of 1, 2, 4, 8 or
+ * 16 blocks. A cluster is a locality preference, not a unit of
+ * ownership. Prefer the remaining free blocks in the preceding data
+ * block's cluster, then search subsequent clusters and wrap once.
+ * The physical bitmap remains exact at individual-block granularity. */
+static int tx_allocate_near(Tx *t,uint32_t hint,uint32_t *out)
+{
+    Volume *v=t->v;uint32_t size=v->bitmap_cluster;
+    if(!size||hint<v->first||hint>=v->blocks)return tx_allocate(t,out);
+    uint32_t first=v->first+((hint-v->first)/size)*size,end=first+size;
+    if(end>v->blocks)end=v->blocks;
+    int rc=tx_allocate_range(t,hint+1,end,out);if(rc!=IFS_FS_NO_SPACE)return rc;
+    rc=tx_allocate_range(t,first,hint,out);if(rc!=IFS_FS_NO_SPACE)return rc;
+    rc=tx_allocate_range(t,end,v->blocks,out);if(rc!=IFS_FS_NO_SPACE)return rc;
+    return tx_allocate_range(t,v->first,first,out);
+}
 static int tx_pointer(Tx *t,uint8_t *raw,uint64_t logical,int create,uint32_t *out)
 {
     Volume *v=t->v;uint32_t fan=v->block/4;unsigned depth=0,idx;
+    uint32_t hint=0;
+    /* Read the preceding logical pointer from the same staged inode.
+     * Looking up a hole never allocates storage. Classic free-list
+     * profiles deliberately retain their existing allocation policy. */
+    if(create&&v->bitmap_cluster&&logical){
+        int rc=tx_pointer(t,raw,logical-1,0,&hint);if(rc)return rc;
+    }
     uint64_t span=1;
     if(logical<10)idx=(unsigned)logical;
     else{
@@ -1019,13 +1045,14 @@ static int tx_pointer(Tx *t,uint8_t *raw,uint64_t logical,int create,uint32_t *o
         idx=9+depth;
     }
     uint8_t *field=raw+12+3*idx;uint32_t b=u24(field,v->be);
-    if(!b&&create){int rc=tx_allocate(t,&b);if(rc)return rc;p24(field,b,v->be);}
+    if(!b&&create){int rc=tx_allocate_near(t,hint,&b);if(rc)return rc;p24(field,b,v->be);}
     for(unsigned i=0;b&&i<depth;i++){
         if(b<v->first||b>=v->blocks||tx_is_free(t,b))return IFS_FS_CORRUPT;
         uint8_t *p;int rc=tx_get(t,b,&p);if(rc)return rc;
         span/=fan;unsigned j=(unsigned)(logical/span);logical%=span;
+        uint32_t parent=b;
         field=p+4*j;b=u32(field,v->be);
-        if(!b&&create){rc=tx_allocate(t,&b);if(rc)return rc;p32(field,b,v->be);}
+        if(!b&&create){rc=tx_allocate_near(t,hint?hint:parent,&b);if(rc)return rc;p32(field,b,v->be);}
     }
     if(b&&(b<v->first||b>=v->blocks||tx_is_free(t,b)))return IFS_FS_CORRUPT;
     *out=b;return IFS_FS_OK;
@@ -1719,6 +1746,27 @@ static int set_metadata_impl(void *handle,const char *path,const IfsFsMetadataV2
     }
     tx_end(&t);return rc;
 }
+/* The Common V2 options blob is bounded and deliberately text-exact;
+ * no locale-dependent number parser or hidden global configuration. */
+static int sco_cluster_option(const IfsFsHostRuntimeV2 *h,uint32_t *cluster)
+{
+    const void *data=NULL;uint32_t bytes=0;
+    int rc=ifs_fs_host_options_v2(h,"sysv",&data,&bytes);
+    if(rc==IFS_FS_NOT_FOUND){*cluster=16;return IFS_FS_OK;}
+    if(rc)return rc;
+    static const char prefix[]="sco-cluster=";
+    if(bytes<sizeof(prefix)||!same(data,prefix,sizeof(prefix)-1))return IFS_FS_INVALID;
+    const uint8_t *p=data;
+    if(bytes==sizeof(prefix)&&
+       (p[sizeof(prefix)-1]=='1'||p[sizeof(prefix)-1]=='2'||
+        p[sizeof(prefix)-1]=='4'||p[sizeof(prefix)-1]=='8')){
+        *cluster=p[sizeof(prefix)-1]-'0';return IFS_FS_OK;
+    }
+    if(bytes==sizeof(prefix)+1&&same(p+sizeof(prefix)-1,"16",2)){
+        *cluster=16;return IFS_FS_OK;
+    }
+    return IFS_FS_INVALID;
+}
 static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *label,uint32_t flags)
 {
     if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
@@ -1729,7 +1777,8 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     /* Preserve existing 1..4 formatting selectors; 5..8 select 512-byte
      * blocks and 9..12 select 2048-byte blocks. Probe identity remains
      * the release/byte-order variant, with block size in volume info. */
-    unsigned bitmap=variant>=28;
+    unsigned bitmap=variant>=28;uint32_t cluster=16;
+    if(bitmap){int rc=sco_cluster_option(h,&cluster);if(rc)return rc;}
     unsigned flavor,order,extended=variant==18||(variant>=23&&variant<=27)||variant==29;
     uint32_t block;
     if(variant<=12){block=variant<=4?1024u:variant<=8?512u:2048u;
@@ -1769,7 +1818,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
         int brc=bitmap_setup(&v,count,lists);if(brc)return brc;
         /* Preserve the released one-list geometry: first map, all list
          * blocks, remaining maps, and then the root directory. */
-        v.bitmap_block=v.first;v.bitmap_cluster=16;
+        v.bitmap_block=v.first;v.bitmap_cluster=cluster;
         for(uint32_t i=0;i<lists;i++){
             v.bitmap_lists[i]=v.first+1u+i;
             brc=bitmap_reserve(&v,v.bitmap_lists[i]);if(brc){dispose(&v);return brc;}

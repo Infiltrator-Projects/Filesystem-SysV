@@ -484,6 +484,34 @@ int main(int argc,char **argv)
         assert(vol->check(v,0,&errors)==0&&!errors);
         assert(core->unmount(v)==0&&!allocs);
     }
+    /* All five documented SCO cluster settings round-trip through
+     * the format options. Invalid values must not change a byte. */
+    if(hosted){
+        const char *opts[]={"sco-cluster=1","sco-cluster=2","sco-cluster=4","sco-cluster=8","sco-cluster=16"};
+        for(unsigned j=0;j<5;j++){
+            memset(disk,0,sizeof disk);sector=512;B=1024;big=0;
+            IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof h,
+              .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
+              .logical_sector_bytes=512,.physical_sector_bytes=512,.maximum_transfer_bytes=4096,
+              .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop,
+              .options_format_id="sysv",.options_data=opts[j],.options_bytes=(uint32_t)strlen(opts[j])};
+            assert(!vol->format(&h,29,"CLUST",0)&&disk[512+452]==(1u<<j));
+            h.options_format_id=NULL;h.options_data=NULL;h.options_bytes=0;
+            void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
+            assert(!core->mount(&h,&v,&i));uint64_t before=i.free_bytes,errors=0;
+            assert(!core->create(v,"/nearby",IFS_FS_ENTRY_FILE));
+            uint8_t data[4096];memset(data,0x5a,sizeof data);
+            assert(!core->write(v,"/nearby",0,data,sizeof data));
+            assert(!core->unmount(v)&&!allocs);
+            assert(!core->mount(&h,&v,&i)&&i.free_bytes==before-sizeof data);
+            uint8_t out[4096];assert(!core->read(v,"/nearby",0,out,sizeof out)&&!memcmp(data,out,sizeof data));
+            assert(!core->remove(v,"/nearby")&&!vol->check(v,0,&errors)&&!errors);
+            assert(!core->unmount(v)&&!allocs);
+            memcpy(saved,disk,sizeof disk);h.options_format_id="sysv";
+            h.options_data="sco-cluster=3";h.options_bytes=13;
+            assert(vol->format(&h,29,"INVALID",0)==IFS_FS_INVALID&&!memcmp(saved,disk,sizeof disk));
+        }
+    }
     /* Verified single-map SCO layout: exact independent bitmap census,
      * reserve map/list zones, native mutation, remount and repair. */
     if(hosted)for(unsigned format=28;format<=29;format++){
