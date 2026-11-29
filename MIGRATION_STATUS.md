@@ -11,3 +11,5 @@ Development selector 20 / probe 17 adds the distinct Tandy 68000 Xenix 3.x 512-b
 Development selectors 21/22 add explicitly selected early Altos/TRS-Xenix V7-derived layouts. They preserve the native clean-state byte and use the shared engine. Original media qualification remains outstanding.
 
 ES51K development formatting supports six block-size/endian combinations (18, 23–27), with long-name mutation fixtures covering both host sector sizes. Bitmap allocation remains distinct.
+
+Native single-map unlogged AFS/EAFS 1KiB LE allocation, formatting, mutation and repair are implemented in development source (selectors 28/29). Pinned independently produced SCO media verifies the bitmap coordinate interpretation. Original logged volumes remain read-only, and multi-map geometry/log replay remain outstanding; CI qualification pending.

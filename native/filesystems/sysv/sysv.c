@@ -45,7 +45,8 @@ typedef struct {Tree tree;uint32_t id,mode,uid,gid,type;} Node;
 typedef struct {
     IfsFsHostRuntimeV2 host;
     uint32_t block,blocks,inodes,first,free_blocks,variant;
-    unsigned be,r4,flavor,extended,bitmap_unknown;
+    unsigned be,r4,flavor,extended,bitmap_unknown,bitmap_readonly;
+    uint32_t bitmap_block,bitmap_list;
     uint64_t super_at,prefix;
     uint8_t *free_map,*owned;
     unsigned stale,recovery;
@@ -74,8 +75,10 @@ static int rd(const Volume *v,uint64_t off,void *p,uint32_t n)
 static int cancel(const Volume *v){return v->host.cancelled&&v->host.cancelled(v->host.context);}
 static int free_zone(const Volume *v,uint32_t b)
 {return v->free_map&&(v->free_map[b/8]&(1u<<(b%8)));}
+static int bitmap_reserved(const Volume *v,uint32_t b)
+{return v->bitmap_block&&(b==v->bitmap_block||b==v->bitmap_list);}
 static int usable(const Volume *v,uint32_t b)
-{return b>=v->first&&b<v->blocks&&!free_zone(v,b);}
+{return b>=v->first&&b<v->blocks&&!bitmap_reserved(v,b)&&!free_zone(v,b);}
 static void dispose(Volume *v)
 {if(v->free_map)v->host.release(v->host.context,v->free_map);if(v->owned)v->host.release(v->host.context,v->owned);zero(v,sizeof(*v));}
 static unsigned name_limit(const Volume *v){return v->extended?MAX_NAME:SHORT_NAME;}
@@ -202,12 +205,50 @@ static int root_check(const Volume *v)
 /* The superblock free cache is a stack. The last entry popped is the
  * next cache block, itself free. Validate the complete chain and exact
  * advertised count, refusing cycles, duplicate blocks and invalid zones. */
+/* SCO OpenServer native 1KiB, single-map AFS/EAFS profile. The pinned
+ * independent EAFS boot image contains a list block pointing to the
+ * bitmap, which is indexed relative to s_firstblk (the first data zone).
+ * A one bit means free. Its 515 set bits match the independently walked
+ * inode graph with zero overlaps or missing zones. Admit only this
+ * fully classified geometry; never infer multi-map or journal formats.
+ * A nonzero logging inode/transaction/version tail forces read-only. */
+static int sco_bitmap_geometry(Volume *v,const uint8_t *sb)
+{
+    if(v->be||v->block!=1024||u32(sb+452,0)!=16||u32(sb+456,0)!=1||
+       u32(sb+468,0)!=1||v->blocks-v->first>v->block*8u)
+        return IFS_FS_UNSUPPORTED;
+    uint32_t map=u32(sb+464,0),list=u32(sb+12,0);
+    if(u32(sb+460,0)!=v->first||map<v->first||map>=v->blocks||
+       list<v->first||list>=v->blocks||map==list)return IFS_FS_CORRUPT;
+    for(unsigned i=16;i<212;i+=4)if(u32(sb+i,0))return IFS_FS_UNSUPPORTED;
+    uint8_t raw[MAX_BLOCK];int rc=rd(v,(uint64_t)list*v->block,raw,v->block);
+    if(rc)return rc;
+    if(u32(raw,0)!=map)return IFS_FS_CORRUPT;
+    for(unsigned i=4;i<v->block;i+=4)if(u32(raw+i,0))return IFS_FS_UNSUPPORTED;
+    v->bitmap_block=map;v->bitmap_list=list;v->bitmap_unknown=0;
+    for(unsigned i=472;i<500;i+=4)if(u32(sb+i,0))v->bitmap_readonly=1;
+    return IFS_FS_OK;
+}
+static int sco_bitmap_load(Volume *v)
+{
+    uint8_t raw[MAX_BLOCK];int rc=rd(v,(uint64_t)v->bitmap_block*v->block,raw,v->block);
+    if(rc)return rc;
+    uint32_t total=0;
+    for(uint32_t bit=0;bit<v->block*8u;bit++)if(raw[bit/8]&(1u<<(bit%8))){
+        if(bit>=v->blocks-v->first)return IFS_FS_CORRUPT;
+        uint32_t z=v->first+bit;
+        if(bitmap_reserved(v,z))return IFS_FS_CORRUPT;
+        v->free_map[z/8]|=(uint8_t)(1u<<(z%8));total++;
+    }
+    return total==v->free_blocks?IFS_FS_OK:IFS_FS_CORRUPT;
+}
 static int load_free(Volume *v,const uint8_t *sb)
 {
     size_t bytes=(v->blocks+7u)/8;
     v->free_map=v->host.allocate(v->host.context,bytes);
     if(!v->free_map)return IFS_FS_NO_MEMORY;
     zero(v->free_map,bytes);
+    if(v->bitmap_block)return sco_bitmap_load(v);
     const Layout *l=&layouts[v->flavor];
     unsigned off=l->free,count=u16(sb+l->nfree,v->be);
     const uint8_t *p=sb+off;uint8_t raw[MAX_BLOCK];uint32_t total=0;
@@ -281,7 +322,7 @@ static int scan_ownership(Volume *v,unsigned strict)
         if(remaining)return IFS_FS_CORRUPT;
     }
     if(strict)for(uint32_t b=v->first;b<v->blocks;b++)
-        if(!free_zone(v,b)&&!(v->owned[b/8]&(1u<<(b%8))))return IFS_FS_CORRUPT;
+        if(!bitmap_reserved(v,b)&&!free_zone(v,b)&&!(v->owned[b/8]&(1u<<(b%8))))return IFS_FS_CORRUPT;
     return IFS_FS_OK;
 }
 /* Independently count every native directory reference, including dot
@@ -416,6 +457,11 @@ static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocato
     v->inodes=(uint32_t)inodes;copy(v->label,sb+l->label,6);
     int rc=IFS_FS_OK;
     if(v->bitmap_unknown){
+        rc=sco_bitmap_geometry(v,sb);
+        if(rc!=IFS_FS_OK&&rc!=IFS_FS_UNSUPPORTED)return rc;
+        if(v->recovery&&(v->bitmap_unknown||v->bitmap_readonly))return IFS_FS_UNSUPPORTED;
+    }
+    if(v->bitmap_unknown){
         /* SCO AFS/EAFS preserves the R4 inode and directory encodings.
          * The original bitmap is not a chained free list. The reader
          * validates ownership without declaring unowned zones free:
@@ -431,10 +477,10 @@ static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocato
             rc=IFS_FS_CORRUPT;
         else{
             rc=load_free(v,sb);if(!rc)rc=root_check(v);
-            if(!rc&&(strict||allow_allocator_repair))rc=scan_ownership(v,1);
-            if(!rc&&(strict||allow_allocator_repair))rc=check_namespace(v);
+            if(!rc&&(strict||allow_allocator_repair||v->bitmap_block))rc=scan_ownership(v,1);
+            if(!rc&&(strict||allow_allocator_repair||v->bitmap_block))rc=check_namespace(v);
         }
-        if(rc!=IFS_FS_CORRUPT||!allow_allocator_repair)return rc;
+        if(rc!=IFS_FS_CORRUPT||!allow_allocator_repair||v->bitmap_readonly)return rc;
         /* A signed clean volume can have damaged allocator metadata.
          * Only explicit writable mounts may attempt recovery, never probe.
          * The full independent graph must be consistent before rebuilding. */
@@ -451,7 +497,7 @@ static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocato
         if(!rc)rc=namespace_graph(v,allow_allocator_repair,NULL,NULL,NULL);
         if(!rc){
             v->free_blocks=0;
-            for(uint32_t b=v->first;b<v->blocks;b++)if(!(v->owned[b/8]&(1u<<(b%8)))){
+            for(uint32_t b=v->first;b<v->blocks;b++)if(!bitmap_reserved(v,b)&&!(v->owned[b/8]&(1u<<(b%8)))){
                 v->free_map[b/8]|=(uint8_t)(1u<<(b%8));v->free_blocks++;
             }
         }
@@ -542,7 +588,7 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out,int allow_allocator_
             else if(state+stamp==SYSV_BAD){v.recovery=1;r4=1;}
             else return IFS_FS_UNSUPPORTED;
         }
-        if(v.bitmap_unknown&&(!r4||v.recovery))return IFS_FS_UNSUPPORTED;
+        if(v.bitmap_unknown&&!r4)return IFS_FS_UNSUPPORTED;
         if(v.extended&&!r4)return IFS_FS_UNSUPPORTED;
         v.r4=(unsigned)r4;v.flavor=r4?SYSV_R4:SYSV_R2;
         v.variant=v.bitmap_unknown?(v.extended?14u:12u)+v.be:v.extended?10u+v.be:(r4?3u:1u)+v.be;
@@ -624,7 +670,7 @@ static int mount_impl(const IfsFsHostRuntimeV2 *h,void **out,IfsFsVolumeInfoV2 *
     unsigned i=0;while(i<SLOTS&&slots[i].token)++i;
     if(i==SLOTS||generation==UINTPTR_MAX)return IFS_FS_BUSY;
     int rc=discover(h,&slots[i],!(h->capabilities&IFS_FS_HOST_READ_ONLY));if(rc)return rc;
-    if(slots[i].bitmap_unknown&&!(h->capabilities&IFS_FS_HOST_READ_ONLY)){dispose(&slots[i]);return IFS_FS_UNSUPPORTED;}
+    if((slots[i].bitmap_unknown||slots[i].bitmap_readonly)&&!(h->capabilities&IFS_FS_HOST_READ_ONLY)){dispose(&slots[i]);return IFS_FS_UNSUPPORTED;}
     if(slots[i].recovery&&(h->capabilities&IFS_FS_HOST_READ_ONLY)){dispose(&slots[i]);return IFS_FS_UNSUPPORTED;}
     if(!(h->capabilities&IFS_FS_HOST_READ_ONLY)){
         rc=scan_ownership(&slots[i],1);if(!rc)rc=namespace_graph(&slots[i],slots[i].recovery,NULL,NULL,NULL);
@@ -733,7 +779,7 @@ static unsigned zone_state(Volume *v,uint64_t at,uint64_t *end)
     if(at<v->prefix){*end=v->prefix;return IFS_FS_SPACE_RESERVED;}
     if(at>=limit){*end=v->host.volume_bytes;return IFS_FS_SPACE_RESERVED;}
     uint32_t b=(uint32_t)((at-v->prefix)/v->block);*end=v->prefix+(uint64_t)(b+1)*v->block;
-    if(b<v->first)return IFS_FS_SPACE_RESERVED;
+    if(b<v->first||bitmap_reserved(v,b))return IFS_FS_SPACE_RESERVED;
     if(free_zone(v,b))return IFS_FS_SPACE_FREE;
     if(v->owned[b/8]&(1u<<(b%8)))return IFS_FS_SPACE_ALLOCATED;
     return IFS_FS_SPACE_UNKNOWN;
@@ -814,6 +860,17 @@ static int flush(const Volume *v){return v->host.flush(v->host.context)?IFS_FS_I
  * The terminal zero entry is not itself a free block. */
 static int build_free(Volume *v,uint8_t *sb)
 {
+    if(v->bitmap_block){
+        uint8_t raw[MAX_BLOCK];zero(raw,v->block);uint32_t total=0;
+        for(uint32_t b=v->first;b<v->blocks;b++)if(free_zone(v,b)){
+            if(bitmap_reserved(v,b))return IFS_FS_CORRUPT;
+            uint32_t bit=b-v->first;raw[bit/8]|=(uint8_t)(1u<<(bit%8));total++;
+        }
+        int rc=wr(v,(uint64_t)v->bitmap_block*v->block,raw,v->block);
+        if(rc)return rc;
+        p32(sb+432,total,0);v->free_blocks=total;
+        return IFS_FS_OK;
+    }
     uint8_t cache[FREE_CACHE*4],raw[MAX_BLOCK];zero(cache,sizeof(cache));
     const Layout *l=&layouts[v->flavor];
     unsigned count=v->flavor==SYSV_COHERENT?0:1;uint32_t total=0;
@@ -1096,7 +1153,8 @@ static int tx_new_inode(Tx *t,uint32_t *id,uint8_t **raw)
 static int create_node(void *handle,const char *path,uint32_t type,const char *target)
 {
     Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
-    if(type<IFS_FS_ENTRY_FILE||type>IFS_FS_ENTRY_SOCKET)return IFS_FS_UNSUPPORTED;
+    if(type<IFS_FS_ENTRY_FILE||type>IFS_FS_ENTRY_SOCKET||
+       (v->bitmap_block&&!v->extended&&type==IFS_FS_ENTRY_LINK))return IFS_FS_UNSUPPORTED;
     unsigned targetlen=0;
     if(type==IFS_FS_ENTRY_LINK){if(!target)return IFS_FS_INVALID;while(target[targetlen]&&targetlen<4096)targetlen++;if(!targetlen||targetlen==4096)return IFS_FS_INVALID;}
     Entry parent;const char *name;uint32_t len,id;uint64_t at;
@@ -1597,13 +1655,14 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
 {
     if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
     if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
-    if(variant<1||variant>27)return IFS_FS_UNSUPPORTED;
+    if(variant<1||variant>29)return IFS_FS_UNSUPPORTED;
     if(variant==19&&!pdp_s5_option(h))return IFS_FS_UNSUPPORTED;
     if(variant>=21&&variant<=22&&early_xenix_option(h)!=(int)(variant-21))return IFS_FS_UNSUPPORTED;
     /* Preserve existing 1..4 formatting selectors; 5..8 select 512-byte
      * blocks and 9..12 select 2048-byte blocks. Probe identity remains
      * the release/byte-order variant, with block size in volume info. */
-    unsigned flavor,order,extended=variant==18||variant>=23;
+    unsigned bitmap=variant>=28;
+    unsigned flavor,order,extended=variant==18||(variant>=23&&variant<=27)||variant==29;
     uint32_t block;
     if(variant<=12){block=variant<=4?1024u:variant<=8?512u:2048u;
         variant=(variant-1u)%4u+1u;flavor=variant>=3?SYSV_R4:SYSV_R2;order=(variant-1u)%2;}
@@ -1611,6 +1670,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     else if(variant==19){block=512;flavor=SYSV_PDP_S5;order=2;}
     else if(variant==20){block=512;flavor=SYSV_XENIX_TANDY;order=1;}
     else if(variant>=21&&variant<=22){block=512;flavor=SYSV_XENIX_V7;order=variant-21;}
+    else if(bitmap){block=1024;flavor=SYSV_R4;order=0;}
     else if(extended){
         /* 18 preserves the released 1KiB little-endian selector. The
          * remaining five ES51K geometries use the same native long
@@ -1633,10 +1693,15 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     uint32_t max_inode_blocks=(extended?65534u:65535u)/(block/INODE);
     if(inode_blocks>max_inode_blocks)inode_blocks=max_inode_blocks;
     v.first=2+inode_blocks;v.inodes=inode_blocks*(block/INODE);
+    uint32_t root_block=v.first;
+    if(bitmap){
+        if(v.blocks-v.first>block*8u||v.blocks-v.first<3)return IFS_FS_UNSUPPORTED;
+        v.bitmap_block=v.first;v.bitmap_list=v.first+1;root_block=v.first+2;
+    }
     v.free_map=h->allocate(h->context,(v.blocks+7u)/8);
     if(!v.free_map)return IFS_FS_NO_MEMORY;
     zero(v.free_map,(v.blocks+7u)/8);
-    for(uint32_t b=v.first+1;b<v.blocks;b++)v.free_map[b/8]|=(uint8_t)(1u<<(b%8));
+    for(uint32_t b=root_block+1;b<v.blocks;b++)v.free_map[b/8]|=(uint8_t)(1u<<(b%8));
     uint8_t sb[1024],data[MAX_BLOCK];zero(sb,sizeof(sb));zero(data,sizeof(data));
     /* Remove a previous conventional SysV identity before creating
      * the larger Xenix superblock at its own native location. */
@@ -1647,16 +1712,26 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
         zero(data,v.block);
         if(b==2){
             /* Inode 1 is the reserved bad-block inode; root is inode 2. */
-            p16(data,0100000u,v.be);p16(data+2,(v.flavor==SYSV_V7||v.flavor==SYSV_PDP_S5||v.flavor==SYSV_XENIX_V7)?0:1,v.be);
+            p16(data,0100000u,v.be);p16(data+2,(v.flavor==SYSV_V7||v.flavor==SYSV_PDP_S5||v.flavor==SYSV_XENIX_V7||bitmap)?0:1,v.be);
             uint8_t *root=data+INODE;p16(root,0040755u,v.be);p16(root+2,2,v.be);
-            p32(root+8,2*DIRENT,v.be);p24(root+12,v.first,v.be);
+            p32(root+8,2*DIRENT,v.be);p24(root+12,root_block,v.be);
         }
         rc=wr(&v,(uint64_t)b*v.block,data,v.block);
     }
     if(!rc){
         zero(data,v.block);p16(data,2,v.be);data[2]='.';
         p16(data+DIRENT,2,v.be);data[DIRENT+2]='.';data[DIRENT+3]='.';
-        rc=wr(&v,(uint64_t)v.first*v.block,data,v.block);
+        rc=wr(&v,(uint64_t)root_block*v.block,data,v.block);
+    }
+    if(!rc&&bitmap){
+        /* Unlogged single-list/single-map native SCO geometry. The
+         * list and bitmap occupy reserved zones, not ordinary inodes. */
+        zero(data,v.block);p32(data,v.bitmap_block,0);
+        rc=wr(&v,(uint64_t)v.bitmap_list*v.block,data,v.block);
+        p16(sb+8,65535,0);p32(sb+12,v.bitmap_list,0);
+        p16(sb+424,1,0);p16(sb+426,400,0);
+        p32(sb+452,16,0);p32(sb+456,1,0);p32(sb+460,v.first,0);
+        p32(sb+464,v.bitmap_block,0);p32(sb+468,1,0);
     }
     if(!rc)rc=build_free(&v,sb);
     if(!rc)rc=flush(&v);

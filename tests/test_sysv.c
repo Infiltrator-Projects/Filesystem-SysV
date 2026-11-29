@@ -476,6 +476,51 @@ int main(int argc,char **argv)
         assert(vol->check(v,0,&errors)==0&&!errors);
         assert(core->unmount(v)==0&&!allocs);
     }
+    /* Verified single-map SCO layout: exact independent bitmap census,
+     * reserve map/list zones, native mutation, remount and repair. */
+    if(hosted)for(unsigned format=28;format<=29;format++){
+        memset(disk,0,sizeof disk);B=1024;big=0;sector=512;
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof h,
+          .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
+          .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
+          .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
+        assert(!vol->format(&h,format,"SCO",0));
+        uint8_t *sb=disk+512;
+        unsigned first=sb[0]|sb[1]<<8;
+        assert(sb[8]==255&&sb[9]==255&&sb[452]==16);
+        assert(sb[12]==first+1&&sb[464]==first&&blk(first+1)[0]==first);
+        assert((blk(first)[0]&7)==0);
+        uint32_t detected=0;assert(!core->probe(&h,&detected)&&detected==(format==28?12u:14u));
+        void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
+        assert(!core->mount(&h,&v,&i));
+        uint64_t initial=i.free_bytes,errors=0;
+        assert(initial==(sizeof disk/B-first-3)*B);
+        assert(!vol->check(v,0,&errors)&&!errors);
+        const char *path=format==29?"/long-native-eafs-file":"/native";
+        assert(!core->create(v,path,IFS_FS_ENTRY_FILE));
+        assert(!core->write(v,path,0,"BITMAP",6));
+        assert(!core->unmount(v)&&!allocs);
+        assert(!core->mount(&h,&v,&i)&&i.free_bytes==initial-B);
+        char out[6];assert(!core->read(v,path,0,out,6)&&!memcmp(out,"BITMAP",6));
+        assert(!vol->check(v,0,&errors)&&!errors);
+        assert(!core->remove(v,path));
+        assert(!vol->query(v,&i)&&i.free_bytes==initial);
+        assert(!core->unmount(v)&&!allocs);
+        /* Corrupt one free bit into the reserved bitmap zone. Repair
+         * must reconstruct the original exact bitmap from ownership. */
+        blk(first)[0]|=1;
+        assert(!core->mount(&h,&v,&i));
+        uint64_t repaired=0;assert(!vol->repair(v,0,&repaired)&&repaired==1);
+        assert(!vol->check(v,0,&errors)&&!errors);
+        assert(!core->unmount(v)&&!allocs&&!(blk(first)[0]&1));
+        /* A logging inode is not safe to mutate using the classic
+         * transaction path. The original layout can still be read. */
+        p32(sb+476,24);
+        assert(core->mount(&h,&v,&i)==IFS_FS_UNSUPPORTED&&!v&&!allocs);
+        h.capabilities=IFS_FS_HOST_READ_ONLY;h.write_at=NULL;h.flush=NULL;
+        assert(!core->mount(&h,&v,&i)&&!vol->check(v,0,&errors)&&!errors);
+        assert(!core->unmount(v)&&!allocs);
+    }
     /* AFS/EAFS native directory and data layout, with opaque bitmap.
      * These are namespace fixtures, not fabricated bitmap qualification. */
     if(hosted)for(unsigned extended=0;extended<2;extended++){

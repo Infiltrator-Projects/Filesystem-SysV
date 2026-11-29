@@ -19,7 +19,7 @@ static void drop(void *c,void *p){(void)c;free(p);}
 int main(int argc,char **argv)
 {
     assert(argc==4);
-    int pdp=!strcmp(argv[3],"pdp");assert(pdp||!strcmp(argv[3],"xenix"));
+    int pdp=!strcmp(argv[3],"pdp"),sco=!strcmp(argv[3],"sco");assert(pdp||sco||!strcmp(argv[3],"xenix"));
     void *lib=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);assert(lib);
     IfsFsModuleApiEntryV2 entry;*(void**)(&entry)=dlsym(lib,IFS_FS_COMMON_EXPORT_V2);assert(entry);
     const IfsFsModuleApiV2 *api=entry();assert(ifs_fs_api_v2_valid(api,"sysv"));
@@ -32,14 +32,14 @@ int main(int argc,char **argv)
         .context=&fd,.read_at=rd,.allocate=alloc,.release=drop};
     uint32_t variant=0;int rc=core->probe(&h,&variant);
     printf("%s probe=%d variant=%u\n",argv[2],rc,variant);
-    assert(!rc&&variant==(pdp?16u:8u));
+    assert(!rc&&variant==(sco?14u:pdp?16u:8u));
     void *v=NULL;IfsFsVolumeInfoV2 info={.structure_bytes=sizeof info};
     rc=core->mount(&h,&v,&info);printf("mount=%d block=%u free=%llu\n",rc,info.block_bytes,(unsigned long long)info.free_bytes);
     assert(!rc&&v&&info.block_bytes==(pdp?512u:1024u));
     if(!rc){
         char name[256];uint32_t bytes;
         rc=vol->label(v,name,sizeof name,&bytes);printf("label=%d %s\n",rc,name);
-        assert(!rc&&!strcmp(name,pdp?"root":"mnt"));
+        assert(!rc);if(!sco)assert(!strcmp(name,pdp?"root":"mnt"));
         for(unsigned i=0;i<1000;i++){
             IfsFsEntryV2 e={.structure_bytes=sizeof e,.name=name,.name_capacity=sizeof name};
             rc=core->directory_entry(v,"/",i,&e);if(rc)break;
@@ -48,10 +48,19 @@ int main(int argc,char **argv)
         uint64_t errors=0;rc=vol->check(v,0,&errors);
         printf("check=%d errors=%llu\n",rc,(unsigned long long)errors);
         assert(!rc&&!errors);
+        if(sco){
+            assert(info.free_bytes==515u*1024u);
+            const IfsFsAllocationOpsV2 *a=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_ALLOCATION);
+            uint64_t at=0,freebytes=0;IfsFsAllocationRangeV2 ranges[16];
+            while(at<h.volume_bytes){uint32_t n=0;assert(!a->map(v,at,ranges,16,&n)&&n);
+                for(unsigned j=0;j<n;j++){assert(ranges[j].physical_offset==at&&ranges[j].length&&ranges[j].state!=IFS_FS_SPACE_UNKNOWN);at+=ranges[j].length;if(ranges[j].state==IFS_FS_SPACE_FREE)freebytes+=ranges[j].length;}}
+            assert(freebytes==info.free_bytes);
+        }
         assert(!core->unmount(v));
     }
     assert(!close(fd));fd=open(argv[2],O_RDWR);assert(fd>=0);
     h.capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE;h.write_at=wr;h.flush=flush;
+    if(sco){assert(core->mount(&h,&v,&info)==IFS_FS_UNSUPPORTED&&!v);puts("Original SCO EAFS bitmap and namespace check PASS; logged writes refused");assert(!close(fd)&&!dlclose(lib));return 0;}
     uint8_t device_info[8],after[8];
     if(pdp){
         assert(core->mount(&h,&v,&info)==IFS_FS_UNSUPPORTED&&!v);
