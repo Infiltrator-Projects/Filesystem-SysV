@@ -414,8 +414,12 @@ static int metadata_impl(void *p,const char *path,IfsFsMetadataV2 *o)
 {
     Volume *v=mounted(p);if(!v||!o||o->structure_bytes<sizeof(*o))return IFS_FS_INVALID;
     Entry e;int rc=resolve(v,path,&e);if(rc)return rc;
-    *o=(IfsFsMetadataV2){.structure_bytes=sizeof(*o),.mask=IFS_FS_META_GET_MODE,
-       .mode=e.node.mode,.owner=e.node.uid,.group=e.node.gid};return IFS_FS_OK;
+    uint8_t raw[INODE];rc=rd(v,(uint64_t)2*v->block+(uint64_t)(e.node.id-1)*INODE,raw,INODE);if(rc)return rc;
+    *o=(IfsFsMetadataV2){.structure_bytes=sizeof(*o),.mask=IFS_FS_META_GET_MODE|IFS_FS_META_GET_TIMES,
+       .mode=e.node.mode,.owner=e.node.uid,.group=e.node.gid,
+       .accessed_ns=(int64_t)u32(raw+52,v->be)*INT64_C(1000000000),
+       .modified_ns=(int64_t)u32(raw+56,v->be)*INT64_C(1000000000),
+       .changed_ns=(int64_t)u32(raw+60,v->be)*INT64_C(1000000000)};return IFS_FS_OK;
 }
 static int label_impl(void *p,char *out,uint32_t cap,uint32_t *n)
 {
@@ -993,23 +997,64 @@ static int repair_impl(void *handle,uint32_t flags,uint64_t *repairs)
     if(!rc){v->recovery=0;v->stale=0;v->revision++;*repairs=1;}
     return rc;
 }
+/* The classic inode stores three unsigned seconds-since-epoch values.
+ * ctime is the inode change time, not a separate birth-time field. */
+static int time_seconds(int64_t ns,uint32_t *seconds)
+{
+    if(ns<0||(uint64_t)ns/UINT64_C(1000000000)>UINT32_MAX)return IFS_FS_INVALID;
+    *seconds=(uint32_t)(ns/INT64_C(1000000000));return IFS_FS_OK;
+}
+static int set_metadata_impl(void *handle,const char *path,const IfsFsMetadataV2 *m)
+{
+    Volume *v=mounted(handle);if(!v||!m||m->structure_bytes<sizeof(*m)||!m->mask||
+        (m->mask&~(IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES)))return IFS_FS_INVALID;
+    Entry e;int rc=resolve(v,path,&e);if(rc)return rc;
+    uint32_t atime=0,mtime=0,ctime=0;
+    if(m->mask&IFS_FS_META_SET_MODE){
+        if((m->mode&0170000u)!=(e.node.mode&0170000u)||m->mode>UINT16_MAX||
+           m->owner>UINT16_MAX||m->group>UINT16_MAX||m->attributes)return IFS_FS_UNSUPPORTED;
+    }
+    if(m->mask&IFS_FS_META_SET_TIMES){
+        if(m->created_ns)return IFS_FS_UNSUPPORTED;
+        rc=time_seconds(m->accessed_ns,&atime);
+        if(!rc)rc=time_seconds(m->modified_ns,&mtime);
+        if(!rc)rc=time_seconds(m->changed_ns,&ctime);
+        if(rc)return rc;
+    }
+    Tx t;rc=tx_begin(v,&t);if(rc){tx_end(&t);return rc;}
+    uint8_t *raw;rc=tx_raw_inode(&t,e.node.id,&raw);
+    if(!rc){
+        if(m->mask&IFS_FS_META_SET_MODE){
+            p16(raw,m->mode,v->be);p16(raw+4,m->owner,v->be);p16(raw+6,m->group,v->be);
+        }
+        if(m->mask&IFS_FS_META_SET_TIMES){
+            p32(raw+52,atime,v->be);p32(raw+56,mtime,v->be);p32(raw+60,ctime,v->be);
+        }
+        rc=tx_commit(&t);
+    }
+    tx_end(&t);return rc;
+}
 static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *label,uint32_t flags)
 {
     if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
     if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
-    if(variant<1||variant>4)return IFS_FS_UNSUPPORTED;
-    /* A 1 KiB block is the default format profile for both releases.
-     * Existing 512 and 2048 byte media are still independently readable. */
-    if(h->volume_bytes%1024||h->volume_bytes/1024<32||h->volume_bytes/1024>MAX_ZONES)return IFS_FS_INVALID;
+    if(variant<1||variant>12)return IFS_FS_UNSUPPORTED;
+    /* Preserve existing 1..4 formatting selectors; 5..8 select 512-byte
+     * blocks and 9..12 select 2048-byte blocks. Probe identity remains
+     * the release/byte-order variant, with block size in volume info. */
+    uint32_t block=variant<=4?1024u:variant<=8?512u:2048u;
+    variant=(variant-1u)%4u+1u;
+    if(h->volume_bytes%block||h->volume_bytes/block<32||h->volume_bytes/block>MAX_ZONES)return IFS_FS_INVALID;
     unsigned len=0;if(label)while(label[len]&&len<7)len++;
     if(len>6)return IFS_FS_INVALID;
     for(unsigned i=0;i<SLOTS;i++)if(slots[i].token)return IFS_FS_BUSY;
-    Volume v={.host=*h,.block=1024,.blocks=(uint32_t)(h->volume_bytes/1024),
+    Volume v={.host=*h,.block=block,.blocks=(uint32_t)(h->volume_bytes/block),
         .be=(variant-1)%2,.r4=variant>=3};
     uint32_t inode_blocks=v.blocks/32;
     if(!inode_blocks)inode_blocks=1;
-    if(inode_blocks>4095)inode_blocks=4095;
-    v.first=2+inode_blocks;v.inodes=inode_blocks*16;
+    uint32_t max_inode_blocks=65535u/(block/INODE);
+    if(inode_blocks>max_inode_blocks)inode_blocks=max_inode_blocks;
+    v.first=2+inode_blocks;v.inodes=inode_blocks*(block/INODE);
     v.free_map=h->allocate(h->context,(v.blocks+7u)/8);
     if(!v.free_map)return IFS_FS_NO_MEMORY;
     zero(v.free_map,(v.blocks+7u)/8);
@@ -1041,9 +1086,9 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
         p16(sb+(v.r4?436:430),v.inodes-2,v.be);
         if(label)copy(sb+(v.r4?440:432),label,len);
         uint32_t now=v.r4?1000000000u:300000000u;
-        p32(sb+420,now,v.be);
+        p32(sb+(v.r4?420:414),now,v.be);
         p32(sb+500,v.r4?UINT32_C(0x7c269d38)-now:UINT32_C(0xcb096f43),v.be);
-        p32(sb+504,MAGIC,v.be);p32(sb+508,2,v.be);
+        p32(sb+504,MAGIC,v.be);p32(sb+508,block==512?1:block==1024?2:3,v.be);
         rc=wr(&v,512,sb,sizeof(sb));if(!rc)rc=flush(&v);
     }
     dispose(&v);return rc;
@@ -1081,6 +1126,7 @@ WRAP(truncate_path,(void *p,const char *s,uint64_t a),mutate_data(p,s,a,NULL,0,1
 WRAP(create_path,(void *p,const char *s,uint32_t t),create_impl(p,s,t))
 WRAP(remove_path,(void *p,const char *s),remove_impl(p,s))
 WRAP(rename_path,(void *p,const char *s,const char *d),rename_impl(p,s,d))
+WRAP(set_metadata,(void *p,const char *s,const IfsFsMetadataV2 *m),set_metadata_impl(p,s,m))
 WRAP(symlink_path,(void *p,const char *s,const char *t),symlink_impl(p,s,t))
 WRAP(hardlink_path,(void *p,const char *s,const char *t),hardlink_impl(p,s,t))
 WRAP(set_label,(void *p,const char *s),set_label_impl(p,s))
@@ -1120,13 +1166,13 @@ static const IfsFsDefragOpsV2 defrag_ops={.header={2,sizeof(defrag_ops),IFS_FS_G
  ,.plan=plan_file,.execute=execute,.verify=verify,.release_plan=release_plan,.recover=repair_volume
 #endif
  };
-static const IfsFsMetadataOpsV2 meta={.header={2,sizeof(meta),IFS_FS_GROUP_METADATA,0,IFS_FS_META_GET_MODE|IFS_FS_META_READLINK
+static const IfsFsMetadataOpsV2 meta={.header={2,sizeof(meta),IFS_FS_GROUP_METADATA,0,IFS_FS_META_GET_MODE|IFS_FS_META_GET_TIMES|IFS_FS_META_READLINK
 #ifndef IFS_BOOT_FIRMWARE
- |IFS_FS_META_SYMLINK|IFS_FS_META_HARDLINK
+ |IFS_FS_META_SYMLINK|IFS_FS_META_HARDLINK|IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES
 #endif
  },.get=metadata,.readlink=readlink_path
 #ifndef IFS_BOOT_FIRMWARE
- ,.symlink=symlink_path,.hardlink=hardlink_path
+ ,.symlink=symlink_path,.hardlink=hardlink_path,.set=set_metadata
 #endif
  };
 static const IfsFsGroupHeaderV2 *group(uint32_t id,uint32_t lo,uint32_t hi)
