@@ -2,7 +2,7 @@
 name: SysV Common V2 development qualification
 on:
   push:
-    branches: [main]
+    branches: [main, 'development/**']
   workflow_dispatch:
 permissions:
   contents: read
