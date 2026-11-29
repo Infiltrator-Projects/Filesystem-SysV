@@ -142,6 +142,23 @@ static int physical_run(const Volume *v,const Tree *t,uint64_t logical,uint32_t 
 }
 static int physical(const Volume *v,const Tree *t,uint64_t logical,uint32_t *out)
 {uint64_t span;return physical_run(v,t,logical,out,&span);}
+/* Operation-local block cursor: no cross-operation cache or stale mount
+ * state. Repeated directory and inode records share a single native block
+ * read. The logical address is checked before resolving its physical block. */
+typedef struct {uint64_t key;unsigned valid;uint8_t bytes[MAX_BLOCK];} ReadCursor;
+static int cursor_read(const Volume *v,ReadCursor *c,uint64_t at,const Tree *tree,void *out,uint32_t n)
+{
+    uint64_t key=at/v->block;unsigned skip=(unsigned)(at%v->block);
+    if(n>v->block-skip)return IFS_FS_INVALID;
+    if(!c->valid||c->key!=key){
+        uint32_t b;int rc=IFS_FS_OK;
+        if(tree){rc=physical(v,tree,key,&b);if(rc)return rc;if(!b)return IFS_FS_CORRUPT;}
+        else {if(key>=v->blocks)return IFS_FS_CORRUPT;b=(uint32_t)key;}
+        rc=rd(v,(uint64_t)b*v->block,c->bytes,v->block);if(rc){c->valid=0;return rc;}
+        c->key=key;c->valid=1;
+    }
+    copy(out,c->bytes+skip,n);return IFS_FS_OK;
+}
 static int tree_read(const Volume *v,const Tree *t,uint64_t at,void *out,uint32_t n)
 {
     if((!out&&n)||at>t->bytes||n>t->bytes-at)return IFS_FS_INVALID;
@@ -161,12 +178,12 @@ static int tree_read(const Volume *v,const Tree *t,uint64_t at,void *out,uint32_
  * each nonterminal 14-byte name chunk; the terminal slot supplies the
  * actual inode. See the 1997 sco_fs announcement and SCO fsdb(ADM).
  * A free entry never terminates a pending name. */
-static int dir_record(const Volume *v,const Tree *tree,uint64_t *pos,
+static int dir_record(const Volume *v,const Tree *tree,ReadCursor *cursor,uint64_t *pos,
                       uint32_t *id,char name[MAX_NAME+1],uint32_t *len)
 {
     *len=0;*id=0;
     while(*pos<tree->bytes){
-        uint8_t raw[DIRENT];int rc=tree_read(v,tree,*pos,raw,DIRENT);if(rc)return rc;
+        uint8_t raw[DIRENT];int rc=cursor_read(v,cursor,*pos,tree,raw,DIRENT);if(rc)return rc;
         *pos+=DIRENT;uint32_t child=u16(raw,v->be);
         if(!child){if(*len)return IFS_FS_CORRUPT;name[0]=0;return IFS_FS_OK;}
         unsigned n=0;while(n<SHORT_NAME&&raw[n+2])n++;
@@ -354,9 +371,10 @@ static int scan_ownership(Volume *v,unsigned strict)
     size_t bytes=(v->blocks+7u)/8;
     if(!v->owned){v->owned=v->host.allocate(v->host.context,bytes);if(!v->owned)return IFS_FS_NO_MEMORY;}
     zero(v->owned,bytes);
+    ReadCursor cursor={0};
     for(uint32_t id=1;id<=v->inodes;id++){
         if(cancel(v))return IFS_FS_BUSY;
-        uint8_t raw[INODE];int rc=rd(v,(uint64_t)2*v->block+(uint64_t)(id-1)*INODE,raw,INODE);if(rc)return rc;
+        uint8_t raw[INODE];int rc=cursor_read(v,&cursor,(uint64_t)2*v->block+(uint64_t)(id-1)*INODE,NULL,raw,INODE);if(rc)return rc;
         uint32_t mode=u16(raw,v->be),links=u16(raw+2,v->be);
         if(!mode&&!links)continue;
         /* The original V7 mkfs creates inode 1 as IFREG with zero
@@ -405,7 +423,7 @@ static int unique_name(Volume *v,const Tree *tree,NameSlot *table,size_t cap,
         if(table[i].hash==hash){
             uint64_t pos=table[i].offset-1;
             char old[MAX_NAME+1];uint32_t id,len;
-            int rc=dir_record(v,tree,&pos,&id,old,&len);if(rc)return rc;
+            ReadCursor collision={0};int rc=dir_record(v,tree,&collision,&pos,&id,old,&len);if(rc)return rc;
             if(id&&len==n&&same(old,name,n))return IFS_FS_CORRUPT;
         }
         i=(i+1)&(cap-1);
@@ -419,8 +437,9 @@ static int namespace_graph(Volume *v,int repair_counts,uint16_t *counts,uint8_t 
     Namespace *ns=v->host.allocate(v->host.context,bytes);
     if(!ns)return IFS_FS_NO_MEMORY;
     zero(ns,bytes);int rc=IFS_FS_OK;NameSlot *names=NULL;
+    ReadCursor inode_cursor={0};
     for(uint32_t id=2;id<=v->inodes;id++){
-        uint8_t raw[INODE];rc=rd(v,(uint64_t)2*v->block+(uint64_t)(id-1)*INODE,raw,INODE);if(rc)goto done;
+        uint8_t raw[INODE];rc=cursor_read(v,&inode_cursor,(uint64_t)2*v->block+(uint64_t)(id-1)*INODE,NULL,raw,INODE);if(rc)goto done;
         ns[id].mode=(uint16_t)u16(raw,v->be);ns[id].links=(uint16_t)u16(raw+2,v->be);
     }
     for(uint32_t id=2;id<=v->inodes;id++){
@@ -431,12 +450,12 @@ static int namespace_graph(Volume *v,int repair_counts,uint16_t *counts,uint8_t 
         size_t cap=4;while(cap<2*(dir.tree.bytes/DIRENT))cap*=2;
         names=v->host.allocate(v->host.context,cap*sizeof(*names));
         if(!names){rc=IFS_FS_NO_MEMORY;goto done;}
-        zero(names,cap*sizeof(*names));
+        zero(names,cap*sizeof(*names));ReadCursor cursor={0};
         for(uint64_t at=0;at<dir.tree.bytes;){
             uint64_t offset=at;
             if(cancel(v)){rc=IFS_FS_BUSY;goto done;}
             char name[MAX_NAME+1];uint32_t child,n;
-            rc=dir_record(v,&dir.tree,&at,&child,name,&n);if(rc)goto done;
+            rc=dir_record(v,&dir.tree,&cursor,&at,&child,name,&n);if(rc)goto done;
             if(!child)continue;
             rc=unique_name(v,&dir.tree,names,cap,offset,name,n);if(rc)goto done;
             if(!ns[child].mode||!ns[child].links||
@@ -520,9 +539,10 @@ static int sco_classic_log_guard(Volume *v,const uint8_t *sb)
     Node root;int rc=inode(v,2,&root);if(rc)return rc;
     if(root.type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_CORRUPT;
     if(root.tree.bytes/DIRENT>MAX_DIR_ENTRIES)return IFS_FS_UNSUPPORTED;
+    ReadCursor cursor={0};
     for(uint64_t at=0;at<root.tree.bytes;){
         char name[MAX_NAME+1];uint32_t id,len;
-        rc=dir_record(v,&root.tree,&at,&id,name,&len);if(rc)return rc;
+        rc=dir_record(v,&root.tree,&cursor,&at,&id,name,&len);if(rc)return rc;
         if(id>=3&&len==9&&((id==ilog&&same(name,".ilog0000",9))||
                            (id==slog&&same(name,".slog0000",9)))){
             v->bitmap_readonly=1;return IFS_FS_OK;
@@ -771,10 +791,10 @@ static int child(const Volume *v,const Node *dir,const char *name,uint32_t lengt
 {
     if(dir->type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_NOT_FOUND;
     if(dir->tree.bytes/DIRENT>MAX_DIR_ENTRIES)return IFS_FS_UNSUPPORTED;
-    int found=0;Entry result;
+    int found=0;Entry result;ReadCursor cursor={0};
     for(uint64_t at=0;at<dir->tree.bytes;){
         Entry e;uint32_t id,n;
-        int rc=dir_record(v,&dir->tree,&at,&id,e.name,&n);if(rc)return rc;
+        int rc=dir_record(v,&dir->tree,&cursor,&at,&id,e.name,&n);if(rc)return rc;
         if(!id)continue;
         e.length=n;
         if((n==1&&e.name[0]=='.')||(n==2&&same(e.name,"..",2)))continue;
@@ -989,7 +1009,7 @@ static int build_free(Volume *v,uint8_t *sb)
  * memory and mark the native superblock dirty durably before writing any
  * allocation or inode changes. On interruption refuse further access;
  * never describe an interrupted transaction as a clean volume. */
-typedef struct Change {struct Change *next;uint32_t b;uint8_t bytes[MAX_BLOCK];} Change;
+typedef struct Change {struct Change *next;uint32_t b;uint8_t bytes[];} Change;
 typedef struct {Volume *v;Change *head;uint8_t *free;uint8_t sb[1024];} Tx;
 static uint64_t inode_at(Volume *v,uint32_t id){return (uint64_t)2*v->block+(uint64_t)(id-1)*INODE;}
 static int tx_begin(Volume *v,Tx *t)
@@ -1010,12 +1030,14 @@ static void tx_end(Tx *t)
     while(t->head){Change *p=t->head;t->head=p->next;t->v->host.release(t->v->host.context,p);}
     if(t->free)t->v->host.release(t->v->host.context,t->free);
 }
+static Change *tx_find(const Tx *t,uint32_t b)
+{for(Change *p=t->head;p;p=p->next)if(p->b==b)return p;return NULL;}
 static int tx_get(Tx *t,uint32_t b,uint8_t **out)
 {
     Volume *v=t->v;
     if(b<2||b>=v->blocks)return IFS_FS_CORRUPT;
-    for(Change *p=t->head;p;p=p->next)if(p->b==b){*out=p->bytes;return IFS_FS_OK;}
-    Change *p=v->host.allocate(v->host.context,sizeof(*p));if(!p)return IFS_FS_NO_MEMORY;
+    Change *p=tx_find(t,b);if(p){*out=p->bytes;return IFS_FS_OK;}
+    p=v->host.allocate(v->host.context,sizeof(*p)+v->block);if(!p)return IFS_FS_NO_MEMORY;
     int rc=rd(v,(uint64_t)b*v->block,p->bytes,v->block);
     if(rc){v->host.release(v->host.context,p);return rc;}
     p->b=b;p->next=t->head;t->head=p;*out=p->bytes;return IFS_FS_OK;
@@ -1157,12 +1179,12 @@ static int tx_commit(Tx *t)
      * stale s_ninode count. Staging reads remain non-destructive. */
     const Layout *l=&layouts[v->flavor];
     uint32_t total=0,n=0;unsigned off=l->inodes;
-    zero(t->sb+off,200);
+    zero(t->sb+off,200);ReadCursor cursor={0};
     for(uint32_t id=3;id<=v->inodes;id++){
         uint8_t stored[INODE],*raw=stored;uint64_t at=inode_at(v,id);
-        Change *p=t->head;while(p&&p->b!=at/v->block)p=p->next;
+        Change *p=tx_find(t,(uint32_t)(at/v->block));
         if(p)raw=p->bytes+at%v->block;
-        else {int rc=rd(v,at,stored,INODE);if(rc)return rc;}
+        else {int rc=cursor_read(v,&cursor,at,NULL,stored,INODE);if(rc)return rc;}
         if(!u16(raw,v->be)&&!u16(raw+2,v->be)){total++;if(n<100)p16(t->sb+off+2*n++,id,v->be);}
     }
     p16(t->sb+l->ninode,n,v->be);p16(t->sb+l->tinode,total,v->be);
@@ -1187,8 +1209,14 @@ static int tx_commit(Tx *t)
         if(p->b>=v->first&&(tx_is_free(t,p->b)||free_zone(v,p->b)))continue;
         rc=wr(v,(uint64_t)p->b*v->block,p->bytes,v->block);if(rc)return rc;
     }
+    /* An overwrite, rename or metadata-only operation often changes no
+     * allocation. Retain the native free stack and every link block in
+     * that case; rebuilding it would add unnecessary writes and failure
+     * windows. The pre/post ownership checks remain mandatory. */
+    int allocation_changed=v->recovery||!same(v->free_map,t->free,(v->blocks+7u)/8u);
     uint8_t *old=v->free_map;v->free_map=t->free;t->free=old;
-    rc=build_free(v,t->sb);if(!rc)rc=flush(v);
+    if(allocation_changed)rc=build_free(v,t->sb);
+    if(!rc)rc=flush(v);
     if(!rc)rc=scan_ownership(v,1);
     if(!rc)rc=check_namespace(v);
     if(!rc)rc=wr(v,v->super_at,t->sb,l->bytes);
@@ -1230,10 +1258,10 @@ static unsigned name_slots(uint32_t len){return len?(len+SHORT_NAME-1u)/SHORT_NA
 static int dir_slot(Volume *v,Node *dir,const char *name,uint32_t len,uint64_t *at,uint32_t *id)
 {
     *id=0;*at=dir->tree.bytes;uint64_t free_at=*at,run_at=0;
-    unsigned need=name_slots(len),run=0;
+    unsigned need=name_slots(len),run=0;ReadCursor cursor={0};
     for(uint64_t pos=0;pos<dir->tree.bytes;){
         uint64_t start=pos;uint32_t childid,n;char actual[MAX_NAME+1];
-        int rc=dir_record(v,&dir->tree,&pos,&childid,actual,&n);if(rc)return rc;
+        int rc=dir_record(v,&dir->tree,&cursor,&pos,&childid,actual,&n);if(rc)return rc;
         if(!childid){
             if(!run)run_at=start;
             if(++run>=need&&free_at==dir->tree.bytes)free_at=run_at;
@@ -1268,9 +1296,18 @@ static int tx_dent(Tx *t,uint8_t *dir,uint64_t at,uint32_t id,const char *name,u
 }
 static int tx_new_inode(Tx *t,uint32_t *id,uint8_t **raw)
 {
-    for(uint32_t i=3;i<=t->v->inodes;i++){
-        int rc=tx_raw_inode(t,i,raw);if(rc)return rc;
-        if(!u16(*raw,t->v->be)&&!u16(*raw+2,t->v->be)){*id=i;zero(*raw,INODE);return IFS_FS_OK;}
+    Volume *v=t->v;ReadCursor cursor={0};
+    /* Consult the validated staged overlay first. Read-only candidate
+     * scans must not stage or rewrite already occupied inode blocks. */
+    for(uint32_t i=3;i<=v->inodes;i++){
+        uint64_t at=inode_at(v,i);uint8_t stored[INODE],*candidate=stored;
+        Change *p=tx_find(t,(uint32_t)(at/v->block));
+        if(p)candidate=p->bytes+at%v->block;
+        else {int rc=cursor_read(v,&cursor,at,NULL,stored,INODE);if(rc)return rc;}
+        if(!u16(candidate,v->be)&&!u16(candidate+2,v->be)){
+            int rc=tx_raw_inode(t,i,raw);if(rc)return rc;
+            *id=i;zero(*raw,INODE);return IFS_FS_OK;
+        }
     }
     return IFS_FS_NO_SPACE;
 }

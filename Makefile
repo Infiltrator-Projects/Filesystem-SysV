@@ -22,15 +22,23 @@ carrier: all firmware
 	$(OBJCOPY) --dump-section .infiltrator_boot=build/carrier/verify.elf build/carrier/SYSV.so build/carrier/verify-carrier.elf
 	cmp build/firmware/SYSV.so build/carrier/verify.elf
 	rm build/carrier/verify.elf build/carrier/verify-carrier.elf
-build/test_sysv: tests/test_sysv.c Makefile
-	mkdir -p build
-	$(CC) $(BASE) $(CFLAGS) -o $@ $< -ldl
 build/test_sco_multilist: tests/sco_multilist.c Makefile
 	mkdir -p build
 	$(CC) $(BASE) $(CFLAGS) -o $@ $< -ldl
-check: carrier build/test_sysv build/test_sco_multilist
-	build/test_sysv ./build/carrier/SYSV.so
-	build/test_sysv ./build/firmware/SYSV.so
+check: carrier build/qualify_sysv build/test_sco_multilist
+	build/qualify_sysv ./build/carrier/SYSV.so --check
+	build/qualify_sysv ./build/firmware/SYSV.so --firmware
 	build/test_sco_multilist ./build/carrier/SYSV.so
 clean:
 	rm -rf build
+
+.PHONY: qualify-new stress-new concurrent-new
+build/qualify_sysv: tests/qualify_sysv.c Makefile
+	mkdir -p build
+	$(CC) $(BASE) $(CFLAGS) -o $@ $< -ldl -pthread
+qualify-new: all build/qualify_sysv
+	build/qualify_sysv ./build/SYSV.so --check
+stress-new: all build/qualify_sysv
+	build/qualify_sysv ./build/SYSV.so --stress
+concurrent-new: all build/qualify_sysv
+	build/qualify_sysv ./build/SYSV.so --concurrent
