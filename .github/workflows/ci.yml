@@ -98,4 +98,4 @@ jobs:
           test ! -e "/$pdf"
           test ! -e "/$so"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-          gh release create "v$version" --target "$GITHUB_SHA" --title "SysV v$version" --notes "Native SysV R2/R4, V7, Coherent, Xenix 1KiB and SCO ES51K; sparse and whole-volume relocation, native active-state recovery and bad-block marker refusal. Proprietary AFS/EAFS bitmap allocation, ISC variants, other Xenix layouts and physical BOOT remain unqualified." "dist/$deb" "$run"
+          gh release create "v$version" --target "$GITHUB_SHA" --title "SysV v$version" --notes "Native SysV R2/R4, V7, Coherent, Xenix 1KiB and SCO ES51K; sparse and whole-volume relocation, native clean/dirty allocator recovery, reference-count repair, duplicate-name rejection, and independent bidirectional original V7 PDP image exchange. Proprietary AFS/EAFS bitmap allocation, ISC variants, other Xenix layouts and physical BOOT remain unqualified." "dist/$deb" "$run"
