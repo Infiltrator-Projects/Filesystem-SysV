@@ -27,9 +27,13 @@ static void *alloc(void *c,size_t n){(void)c;return malloc(n);}
 static void drop(void *c,void *p){(void)c;free(p);}
 static void oracle_open(const char *path,int create)
 {
+    fprintf(stderr,"oracle open %s create=%d\n",path,create);
     assert(dsk_open(path,BLOCKS,0,create,1,0)==0);
+    fprintf(stderr,"oracle disk opened\n");
     if(create){struct v7fs_flparams interleave={.m=3,.n=50};assert(v7fs_mkfs(BLOCKS,40,&interleave)==0);}
+    fprintf(stderr,"oracle initialize\n");
     assert(v7fs_init(0)==0);
+    fprintf(stderr,"oracle initialized\n");
     assert(v7fs_setreuid(0,0)==0&&v7fs_setregid(0,0)==0);
 }
 static void oracle_write(const char *path)
@@ -55,7 +59,7 @@ int main(int argc,char **argv)
     const IfsFsCoreOpsV2 *core=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_CORE);
     const IfsFsVolumeOpsV2 *vol=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
     assert(core&&vol);
-    oracle_open(argv[2],1);oracle_write("/foreign");oracle_close();
+    oracle_open(argv[2],1);fprintf(stderr,"oracle write foreign\n");oracle_write("/foreign");oracle_close();
     int fd=open(argv[2],O_RDWR);assert(fd>=0);
     IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
         .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=BYTES,

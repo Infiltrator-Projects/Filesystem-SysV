@@ -31,8 +31,8 @@ jobs:
           set -eu
           objects="ancient-src/v7/sys/alloc.o ancient-src/v7/dev/bio.o ancient-src/v7/sys/subr.o ancient-src/v7/sys/iget.o ancient-src/v7/sys/rdwri.o ancient-src/v7/sys/nami.o ancient-src/v7/sys/fio.o ancient-src/v7/sys/pipe.o ancient-src/v7/sys/sys2.o ancient-src/v7/sys/sys3.o ancient-src/v7/sys/sys4.o ancient-src/v7/sys/main.o src/v7fs.o src/v7adapt.o src/idmap.o src/dskio.o"
           make -C v7-oracle $objects
-          cc -std=c11 -D_FILE_OFFSET_BITS=64 -I Libraries/include -I v7-oracle/src tests/v7_exchange.c $(printf 'v7-oracle/%s ' $objects) -ldl -o build/v7_exchange
-          build/v7_exchange ./build/SYSV.so build/v7-foreign.img build/v7-native.img
+          cc -g -std=c11 -D_FILE_OFFSET_BITS=64 -I Libraries/include -I v7-oracle/src tests/v7_exchange.c $(printf 'v7-oracle/%s ' $objects) -ldl -o build/v7_exchange
+          build/v7_exchange ./build/SYSV.so build/v7-foreign.img build/v7-native.img || { gdb -batch -ex run -ex bt --args build/v7_exchange ./build/SYSV.so build/v7-foreign.img build/v7-native.img; exit 1; }
       - run: |
           make clean
           make CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" check
