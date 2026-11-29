@@ -7,7 +7,7 @@
 #include <string.h>
 enum {N=256,MAX=N*2048};
 static uint8_t disk[MAX],saved[MAX];
-static uint8_t large[8300u*1024u];static unsigned big,B,sector,allocs,fail;
+static uint8_t large[8700u*1024u];static unsigned big,B,sector,allocs,fail;
 static int fail_write_after=-1;
 static void p16(uint8_t *p,uint32_t n){p[big?0:1]=n>>8;p[big?1:0]=n;}
 static void p32(uint8_t *p,uint32_t n){p16(p+(big?0:2),n>>16);p16(p+(big?2:0),n);}
@@ -55,7 +55,10 @@ static int wr(void *c,uint64_t off,const void *in,uint32_t n)
 static int large_rd(void *c,uint64_t off,void *out,uint32_t n)
 {(void)c;if(off>sizeof large||n>sizeof large-off||off%512||n%512)return -1;memcpy(out,large+off,n);return 0;}
 static int large_wr(void *c,uint64_t off,const void *in,uint32_t n)
-{(void)c;(void)off;(void)in;(void)n;assert(!"multi-map write must never reach host");return -1;}
+{(void)c;if(off>sizeof large||n>sizeof large-off||off%512||n%512)return -1;
+ if(fail_write_after==0)return -1;
+ if(fail_write_after>0)fail_write_after--;
+ memcpy(large+off,in,n);return 0;}
 static int flush(void *c){(void)c;return fail?-1:0;}
 static uint64_t clock_now(void *c){(void)c;return UINT64_C(1795910400000000000);}
 static void *alloc(void *c,size_t n){(void)c;void *p=malloc(n);if(p)++allocs;return p;}
@@ -600,10 +603,10 @@ int main(int argc,char **argv)
     /* Independently byte-authored two-map extension of the verified
      * list encoding. This is a structural fixture, not an original SCO
      * interoperability claim. Test page-boundary mapping, reserved
-     * blocks, tail bits, duplicate pointers and conservative write refusal. */
+     * blocks, tail bits, duplicate pointers and cross-page mutation. */
     {
         memset(large,0,sizeof large);big=0;
-        const unsigned first=10,blocks=8300,root=13;
+        const unsigned first=10,blocks=8700,root=13;
         uint8_t *sb=large+512;
         p16(sb,first);p32(sb+4,blocks);p16(sb+8,65535);p32(sb+12,11);
         p32(sb+420,1000000000u);p32(sb+432,blocks-root-1);
@@ -638,7 +641,16 @@ int main(int argc,char **argv)
         assert(freebytes==i.free_bytes&&!core->unmount(v)&&!allocs);
         if(hosted){
             h.capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE;h.write_at=large_wr;h.flush=flush;
-            assert(core->mount(&h,&v,&i)==IFS_FS_UNSUPPORTED&&!v&&!allocs);
+            assert(!core->mount(&h,&v,&i));
+            const uint64_t initial=i.free_bytes;
+            assert(!core->create(v,"/native-multi-map-file",IFS_FS_ENTRY_FILE));
+            assert(!core->write(v,"/native-multi-map-file",0,"MAP",3));
+            assert(!core->unmount(v)&&!allocs);
+            assert(!core->mount(&h,&v,&i)&&i.free_bytes==initial-1024);
+            char data[3];assert(!core->read(v,"/native-multi-map-file",0,data,3)&&!memcmp(data,"MAP",3));
+            assert(!core->remove(v,"/native-multi-map-file"));
+            assert(!vol->query(v,&i)&&i.free_bytes==initial);
+            assert(!core->unmount(v)&&!allocs);
             h.capabilities=IFS_FS_HOST_READ_ONLY;h.write_at=NULL;h.flush=NULL;
         }
         p32(large+11*1024+4,10);
@@ -648,6 +660,26 @@ int main(int argc,char **argv)
         assert(core->probe(&h,&detected)==IFS_FS_CORRUPT&&!detected&&!allocs);
         large[12*1024+1023]=0;
         assert(!core->probe(&h,&detected)&&detected==14&&!allocs);
+        if(hosted){
+            h.capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE;h.write_at=large_wr;h.flush=flush;
+            /* Formatting also emits all bitmap pages, with the final
+             * partial page zero beyond the last data zone. */
+            assert(!vol->format(&h,29,"MULTI",0));
+            assert(!core->probe(&h,&detected)&&detected==14);
+            assert(!core->mount(&h,&v,&i)&&!vol->check(v,0,&errors)&&!errors);
+            unsigned start=large[512]|large[513]<<8;
+            unsigned maps=(blocks-start+8191)/8192;
+            assert(maps==2);
+            assert(!core->create(v,"/native",IFS_FS_ENTRY_FILE));
+            fail_write_after=1;
+            assert(core->write(v,"/native",0,"X",1)==IFS_FS_IO_ERROR);
+            fail_write_after=-1;
+            assert(!core->unmount(v)&&!allocs);
+            assert(!core->mount(&h,&v,&i));
+            uint64_t repaired=0;assert(!vol->repair(v,0,&repaired)&&repaired==1);
+            assert(!vol->check(v,0,&errors)&&!errors);
+            assert(!core->unmount(v)&&!allocs);
+        }
     }
     puts("SysV R2/R4, endian, geometry, free-chain, sparse and indirect reads and native mutations PASS");dlclose(lib);return 0;
 }

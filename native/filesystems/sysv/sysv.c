@@ -236,8 +236,9 @@ static int sco_bitmap_geometry(Volume *v,const uint8_t *sb)
      * pointers and bits are first-data-zone relative. For larger maps
      * require exactly enough unique list entries, no extra metadata,
      * and a complete independent ownership census before exposing any
-     * allocation result. Keep multi-map mutation disabled until the
-     * layout has independent foreign media qualification. */
+     * allocation result. Unlogged, structurally proven lists may use
+     * the same native dirty-state protocol; foreign media qualification
+     * is distinct from implementation. */
     for(uint32_t i=0;i<count;i++){
         uint32_t z=u32(raw+4*i,0);
         if(z<v->first||z>=v->blocks||z==list)return IFS_FS_CORRUPT;
@@ -246,7 +247,6 @@ static int sco_bitmap_geometry(Volume *v,const uint8_t *sb)
     }
     for(unsigned i=count*4u;i<v->block;i+=4)if(u32(raw+i,0))return IFS_FS_UNSUPPORTED;
     v->bitmap_block=map;v->bitmap_list=list;v->bitmap_count=count;v->bitmap_unknown=0;
-    if(count>1)v->bitmap_readonly=1;
     for(unsigned i=472;i<500;i+=4)if(u32(sb+i,0))v->bitmap_readonly=1;
     return IFS_FS_OK;
 }
@@ -886,14 +886,23 @@ static int flush(const Volume *v){return v->host.flush(v->host.context)?IFS_FS_I
 static int build_free(Volume *v,uint8_t *sb)
 {
     if(v->bitmap_block){
-        if(v->bitmap_count!=1||v->bitmap_readonly)return IFS_FS_UNSUPPORTED;
-        uint8_t raw[MAX_BLOCK];zero(raw,v->block);uint32_t total=0;
-        for(uint32_t b=v->first;b<v->blocks;b++)if(free_zone(v,b)){
-            if(bitmap_reserved(v,b))return IFS_FS_CORRUPT;
-            uint32_t bit=b-v->first;raw[bit/8]|=(uint8_t)(1u<<(bit%8));total++;
+        if(!v->bitmap_count||v->bitmap_readonly)return IFS_FS_UNSUPPORTED;
+        uint8_t raw[MAX_BLOCK];uint32_t total=0,span=v->block*8u;
+        /* Preserve the physical list and the native allocation metadata.
+         * Each page covers a disjoint relative data-zone interval.
+         * Publish the clean superblock only after all pages are durable. */
+        for(uint32_t page=0;page<v->bitmap_count;page++){
+            if(cancel(v))return IFS_FS_BUSY;
+            zero(raw,v->block);
+            uint32_t base=v->first+page*span,end=base+span;
+            if(end>v->blocks)end=v->blocks;
+            for(uint32_t b=base;b<end;b++)if(free_zone(v,b)){
+                if(bitmap_reserved(v,b))return IFS_FS_CORRUPT;
+                uint32_t bit=b-base;raw[bit/8]|=(uint8_t)(1u<<(bit%8));total++;
+            }
+            int rc=wr(v,(uint64_t)v->bitmap_zones[page]*v->block,raw,v->block);
+            if(rc)return rc;
         }
-        int rc=wr(v,(uint64_t)v->bitmap_block*v->block,raw,v->block);
-        if(rc)return rc;
         p32(sb+432,total,0);v->free_blocks=total;
         return IFS_FS_OK;
     }
@@ -1721,9 +1730,14 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     v.first=2+inode_blocks;v.inodes=inode_blocks*(block/INODE);
     uint32_t root_block=v.first;
     if(bitmap){
-        if(v.blocks-v.first>block*8u||v.blocks-v.first<3)return IFS_FS_UNSUPPORTED;
-        v.bitmap_block=v.first;v.bitmap_list=v.first+1;v.bitmap_count=1;
-        v.bitmap_zones[0]=v.bitmap_block;root_block=v.first+2;
+        uint32_t span=block*8u;
+        v.bitmap_count=(v.blocks-v.first+span-1u)/span;
+        if(!v.bitmap_count||v.bitmap_count>block/4u||
+           v.blocks-v.first<=v.bitmap_count+1u)return IFS_FS_UNSUPPORTED;
+        v.bitmap_block=v.first;v.bitmap_list=v.first+1;
+        for(uint32_t i=0;i<v.bitmap_count;i++)
+            v.bitmap_zones[i]=v.first+i+(i?1u:0u);
+        root_block=v.first+v.bitmap_count+1u;
     }
     v.free_map=h->allocate(h->context,(v.blocks+7u)/8);
     if(!v.free_map)return IFS_FS_NO_MEMORY;
@@ -1751,9 +1765,10 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
         rc=wr(&v,(uint64_t)root_block*v.block,data,v.block);
     }
     if(!rc&&bitmap){
-        /* Unlogged single-list/single-map native SCO geometry. The
-         * list and bitmap occupy reserved zones, not ordinary inodes. */
-        zero(data,v.block);p32(data,v.bitmap_block,0);
+        /* Unlogged single-list native SCO geometry. The list and
+         * every bitmap page occupy reserved zones, not ordinary inodes. */
+        zero(data,v.block);
+        for(uint32_t i=0;i<v.bitmap_count;i++)p32(data+i*4u,v.bitmap_zones[i],0);
         rc=wr(&v,(uint64_t)v.bitmap_list*v.block,data,v.block);
         p16(sb+8,65535,0);p32(sb+12,v.bitmap_list,0);
         p16(sb+424,1,0);p16(sb+426,400,0);
