@@ -252,6 +252,41 @@ int main(int argc,char **argv)
         assert(allocation->map(v,at,runs,4,&n)==IFS_FS_END&&!n&&freebytes==initial);
         assert(core->unmount(v)==0&&!allocs);
     }
+    /* Native SCO ES51K names: chained 0xffff slots followed by the inode. */
+    if(hosted){
+        memset(disk,0,sizeof disk);sector=512;B=1024;
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
+          .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
+          .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
+          .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
+        assert(vol->format(&h,18,"ES51K",0)==0);
+        uint32_t variant=0;assert(core->probe(&h,&variant)==0&&variant==10);
+        void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
+        assert(core->mount(&h,&v,&i)==0&&v&&i.max_name_bytes==255);
+        char path[257],other[257],name[256],buf[8];path[0]='/';other[0]='/';
+        for(unsigned j=1;j<=255;j++)path[j]=(char)('a'+j%26);
+        path[256]=0;memcpy(other,path,sizeof path);other[255]='Z';
+        assert(core->create(v,path,IFS_FS_ENTRY_FILE)==0);
+        assert(core->write(v,path,0,"EXTENDED",8)==0);
+        assert(core->create(v,other,IFS_FS_ENTRY_FILE)==0);
+        IfsFsEntryV2 e={.structure_bytes=sizeof e,.name=name,.name_capacity=sizeof name};
+        assert(core->directory_entry(v,"/",0,&e)==0&&e.name_bytes==255&&!strcmp(name,path+1));
+        assert(core->directory_entry(v,"/",1,&e)==0&&e.name_bytes==255&&!strcmp(name,other+1));
+        assert(core->rename(v,path,"/short")==0);
+        assert(core->read(v,"/short",0,buf,8)==0&&!memcmp(buf,"EXTENDED",8));
+        assert(core->stat(v,path,&e)==IFS_FS_NOT_FOUND);
+        assert(core->rename(v,"/short",path)==0);
+        assert(meta->hardlink(v,path,"/another_long_alias_with_multiple_chunks")==0);
+        assert(core->remove(v,path)==0);
+        assert(core->unmount(v)==0&&!allocs);
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(core->read(v,"/another_long_alias_with_multiple_chunks",0,buf,8)==0&&!memcmp(buf,"EXTENDED",8));
+        assert(core->stat(v,other,&e)==0&&e.name_bytes==255);
+        assert(core->remove(v,other)==0);
+        assert(core->remove(v,"/another_long_alias_with_multiple_chunks")==0);
+        uint64_t errors;assert(vol->check(v,0,&errors)==0&&!errors);
+        assert(core->unmount(v)==0&&!allocs);
+    }
     /* Generate a conventional native volume, shift it by the documented
      * whole-track prefix, then prove that physical maps and writes remain
      * partition-relative and never overwrite that prefix. */
