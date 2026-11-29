@@ -22,7 +22,7 @@ static void fixture(unsigned r4)
     /* Two cached free blocks, followed by a terminal free-list block. */
     p32(sb+(r4?12:8),200);p32(sb+(r4?16:12),201);
     p16(blk(200),2);p32(blk(200)+(r4?4:2),0);p32(blk(200)+(r4?8:6),202);
-    p32(sb+(r4?432:426),3);p32(sb+420,1000000000);
+    p32(sb+(r4?432:426),3);p32(sb+(r4?420:414),r4?1000000000u:300000000u);
     memcpy(sb+(r4?440:432),"SYSV",4);
     p32(sb+500,r4?0x7c269d38u-1000000000u:0xcb096f43u);
     p32(sb+504,0xfd187e20);p32(sb+508,B==512?1:B==1024?2:3);
@@ -117,16 +117,16 @@ int main(int argc,char **argv)
         assert(!memcmp(disk,saved,sizeof disk));
       }
     }
-    if(hosted)for(unsigned variant=1;variant<=4;variant++)for(sector=512;sector<=4096;sector*=8){
-        memset(disk,0,sizeof(disk));B=1024;
+    if(hosted)for(unsigned variant=1;variant<=12;variant++)for(sector=512;sector<=4096;sector*=8){
+        memset(disk,0,sizeof(disk));B=variant<=4?1024:variant<=8?512:2048;
         IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
           .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
           .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
           .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
         assert(vol->format(&h,variant,"NATIVE",0)==0);
-        uint32_t detected=0;assert(core->probe(&h,&detected)==0&&detected==variant);
+        uint32_t detected=0;assert(core->probe(&h,&detected)==0&&detected==(variant-1)%4+1);
         void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
-        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(core->mount(&h,&v,&i)==0&&v&&i.block_bytes==B);
         uint64_t initial=i.free_bytes,errors=99;
         assert(vol->check(v,0,&errors)==0&&!errors);
         assert(vol->set_label(v,"MUTATE")==0);
@@ -134,6 +134,12 @@ int main(int argc,char **argv)
         assert(vol->label(v,label,sizeof(label),&labelbytes)==0&&labelbytes==6&&!strcmp(label,"MUTATE"));
         assert(core->create(v,"/dir",IFS_FS_ENTRY_DIRECTORY)==0);
         assert(core->create(v,"/dir/file",IFS_FS_ENTRY_FILE)==0);
+        IfsFsMetadataV2 metadata={.structure_bytes=sizeof(metadata),.mask=IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES,
+          .mode=0100600,.owner=42,.group=123,.accessed_ns=INT64_C(1700000000000000000),
+          .modified_ns=INT64_C(1700000001000000000),.changed_ns=INT64_C(1700000002000000000)};
+        assert(meta->set(v,"/dir/file",&metadata)==0);
+        assert(meta->get(v,"/dir/file",&metadata)==0&&metadata.mode==0100600&&metadata.owner==42&&metadata.group==123&&
+          metadata.accessed_ns==INT64_C(1700000000000000000)&&metadata.modified_ns==INT64_C(1700000001000000000)&&metadata.changed_ns==INT64_C(1700000002000000000));
         assert(core->create(v,"/dir/file",IFS_FS_ENTRY_FILE)==IFS_FS_EXISTS);
         uint8_t data[2048],out[2048];for(unsigned j=0;j<sizeof(data);j++)data[j]=(uint8_t)(j*17u+5);
         assert(core->write(v,"/dir/file",0,data,sizeof(data))==0);
@@ -181,6 +187,7 @@ int main(int argc,char **argv)
         assert(core->unmount(v)==0&&!allocs);
         assert(core->mount(&h,&v,&i)==0&&v);
         assert(vol->label(v,label,sizeof(label),&labelbytes)==0&&!strcmp(label,"MUTATE"));
+        assert(meta->get(v,"/moved",&metadata)==0&&metadata.mode==0100600&&metadata.owner==42&&metadata.group==123);
         assert(core->read(v,"/moved",0,out,1027)==0&&!memcmp(out,data,1027));
         /* Interrupt immediately after durable dirty publication. No
          * committed inode or data changes are yet visible. A new mount
