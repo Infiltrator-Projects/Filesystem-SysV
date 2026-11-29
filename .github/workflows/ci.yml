@@ -87,6 +87,26 @@ jobs:
               objdump -d "$f" 2>/dev/null | sed -n '/<.*s5l.*>:/,+100p' | head -n 1100 || :
             fi
           done
+      - name: Locate independent installed ISC disk filesystem (research only)
+        continue-on-error: true
+        timeout-minutes: 4
+        run: |
+          set -eu
+          mkdir -p build/isc-installed
+          curl -fLsS --retry 1 --max-time 100 --max-filesize 350000000 'https://files.42718.net/mirror/tenox/os/interactiveunix/3.x/ix30-86box.rar' -o build/isc-installed/ix30.rar
+          sha256sum build/isc-installed/ix30.rar
+          7z l build/isc-installed/ix30.rar | tail -n 50
+          7z x -y -obuild/isc-installed/extracted build/isc-installed/ix30.rar >/dev/null
+          find build/isc-installed/extracted -type f -printf '%s %p\n' | sort -nr | head -n 30
+          find build/isc-installed/extracted -type f -size +10M -size -1200M -print0 | while IFS= read -r -d '' img; do
+            file "$img"
+            build/isc_evidence "$img" build/isc-binaries/installed
+          done
+          for f in build/isc-binaries/installed*; do
+            test -f "$f" || continue
+            file "$f"
+            strings -a "$f" | grep -Ei 's5l|ldirect|long.?name' | head -n 30 || :
+          done
       - name: Independent original V7 image exchange (test only)
         run: |
           set -eu

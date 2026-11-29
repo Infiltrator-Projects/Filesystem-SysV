@@ -3,7 +3,12 @@
  * No part of this tool is linked into the production filesystem.
  * Only bounded original inode extents and plausible COFF file
  * headers are copied to the disposable evidence directory. */
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,7 +50,7 @@ static void fs(const unsigned char *p,size_t n,const char *prefix,size_t base)
     uint32_t first=u16(sb),blocks=u32(sb+4),type=u32(sb+508);
     if(type<1||type>3)return;
     uint32_t b=256u<<type;
-    if(first<3||first>=blocks||blocks>n/b)return;
+    if(first<3||first>=blocks||blocks>n/b||(first-2)>65535u/(b/64))return;
     printf("ISC filesystem base=%zu magic=%08x type=%u first=%u blocks=%u\n",base,u32(sb+504),type,first,blocks);
     for(uint32_t id=1;id<=(first-2)*b/64;id++){
         const unsigned char *ino=p+2*b+(id-1)*64;
@@ -75,16 +80,17 @@ static void fs(const unsigned char *p,size_t n,const char *prefix,size_t base)
 int main(int argc,char **argv)
 {
     if(argc!=3)return 1;
-    FILE *f=fopen(argv[1],"rb");if(!f)return 1;
-    if(fseek(f,0,SEEK_END))return 1;
-    long end=ftell(f);if(end<1024||end>64*1024*1024)return 1;
-    rewind(f);size_t n=(size_t)end;
-    unsigned char *p=malloc(n);if(!p)return 1;
-    if(fread(p,1,n,f)!=n||fclose(f)){free(p);return 1;}
+    int fd=open(argv[1],O_RDONLY);if(fd<0)return 1;
+    struct stat st;if(fstat(fd,&st)||st.st_size<1024||
+       (uint64_t)st.st_size>UINT64_C(1200)*1024*1024){close(fd);return 1;}
+    size_t n=(size_t)st.st_size;
+    const unsigned char *p=mmap(NULL,n,PROT_READ,MAP_PRIVATE,fd,0);
+    close(fd);if(p==MAP_FAILED)return 1;
     for(size_t i=0;i+1024<=n;i+=512){
         uint32_t magic=u32(p+i+1016);
         if((magic&0xffffff00u)==0xfd187e00u)fs(p+i,n-i,argv[2],i);
     }
+    if(n>64u*1024u*1024u){munmap((void*)p,n);return 0;}
     /* Original boot media may carry uncompressed i386 COFF images
      * outside the filesystem. Check the header and bounded sections. */
     for(size_t i=0;i+20<n;i+=512){
@@ -107,5 +113,5 @@ int main(int argc,char **argv)
             save(argv[2],1000000u+(unsigned)i,q,len);
         }
     }
-    free(p);return 0;
+    munmap((void*)p,n);return 0;
 }
