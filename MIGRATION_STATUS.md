@@ -1,5 +1,5 @@
 # SysV Common V2 migration
 
-Native R2/R4, both byte orders, 512/1024/2048-byte reading and native 1024-byte formatting. Namespace mutation, link operations, sparse indirect-tree allocation and truncation, labels, complete allocation and namespace validation, dense-file defragmentation, and bounded explicit dirty-state allocator recovery are implemented through Common V2. Both hosted and freestanding profiles share the native engine.
+Implemented System V R2/R4 with both byte orders and all three block sizes, native V7 LE/PDP, Coherent PDP, 1KiB Xenix LE/BE, recognized System V track prefixes, native namespace/data/metadata mutation, link operations, sparse indirect allocation and truncation, labels, allocation ownership/namespace validation, dense-file defragmentation and bounded dirty-state allocator recovery. Tests cover seventeen format combinations, offset-aware writes and native timestamp updates.
 
-Outstanding: historical non-R2/R4 variants, nonstandard placements, formatting with alternate block sizes, full metadata mutation, broad structural repair, independent vintage media and physical BOOT qualification. Exact-revision CI must establish each release. No full-format completion claim.
+Not a full-format completion claim: independent vintage-media qualification, SCO EAFS and ISC long names, other Xenix layouts, sparse extent mapping/relocation, ambiguous structural repair and physical BOOT qualification remain outstanding.

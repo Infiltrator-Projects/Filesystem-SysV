@@ -84,4 +84,4 @@ jobs:
           test ! -e "/$pdf"
           test ! -e "/$so"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-          gh release create "v$version" --target "$GITHUB_SHA" --title "SysV v$version" --notes "Read-only Common V2 provider and reference PDF; exact-revision development and native build tests passed. Physical boot and unadvertised operations are not qualified." "dist/$deb" "$run"
+          gh release create "v$version" --target "$GITHUB_SHA" --title "SysV v$version" --notes "Native SysV R2/R4 read/write and format at all three block sizes; V7, Coherent and 1KiB Xenix layouts; track offsets, links, metadata, allocation, dense defrag and bounded dirty-state recovery. Exact-revision CI; independent vintage media, SCO EAFS, sparse defrag and physical BOOT remain unqualified." "dist/$deb" "$run"

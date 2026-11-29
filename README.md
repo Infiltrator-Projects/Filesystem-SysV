@@ -1,11 +1,11 @@
 # Filesystem-SysV
 
-Native Common V2 System V Release 2 and Release 4 provider, supporting little- and big-endian clean media with 512/1024/2048-byte filesystem blocks. Hosted and import-free firmware builds share the native engine.
+Native Common V2 provider for System V Release 2 and Release 4, little/big endian, with 512/1024/2048-byte blocks. Includes historical V7 LE/PDP, Coherent PDP and 1024-byte-block Xenix LE/BE layouts, plus recognized System V track-prefix layouts.
 
-Hosted implementation provides native 1024-byte-block formatting in all four release/endian variants, file and directory creation, sparse writes, truncation, removal, rename, hardlinks, symlinks, labels, sync, ownership and namespace checks, whole-volume allocation maps and dense-file defragmentation through direct and single/double/triple indirect trees.
+Hosted operations include native formatting, file and directory creation, sparse writes, truncation, removal, rename, hardlinks, symlinks, native mode/owner/group and seconds-resolution times, labels, sync, ownership and namespace checks, allocation maps and dense-file relocation using direct through triple-indirect trees. Mutations use the native stacked free list and dirty-superblock publication. Explicit recovery rebuilds the allocator only when the inode and namespace ownership graph is consistent. The freestanding reader uses the same engine.
 
-The allocator implements the historical stacked free-list layout. Mutations stage changes in memory, publish a durable dirty superblock before storage updates, and require ownership and namespace verification before publishing the clean state. Explicit repair can rebuild the allocator after an interruption when all inode and directory relationships are independently valid. Conflicting ownership, damaged namespace and ambiguous geometry are refused rather than guessed.
+Format selectors 1–4 use 1024-byte System V blocks, 5–8 use 512, 9–12 use 2048, 13/14 use V7 LE/PDP, 15 Coherent, 16/17 Xenix LE/BE. Probe identities are 1–9; actual block size comes from the mounted volume. Native fixtures cover all seventeen formatting selectors and documented track prefixes. No external formatter or kernel filesystem is used in production.
 
-Outstanding: Xenix, Coherent, V7, SCO EAFS and nonstandard superblock placements; independent vintage-media qualification, formatting at 512/2048 bytes, full metadata mutation, broader damaged-namespace recovery, and physical BOOT qualification. Refer to exact-revision CI. No external formatter or kernel filesystem is used by the provider.
+Scope limits: independent historical media qualification, SCO EAFS and ISC long-name layouts, other Xenix block layouts, sparse-hole extent mapping and relocation, recovery of ambiguous namespace damage, and physical BOOT qualification. Refer to exact-revision CI.
 
 [Manual](docs/SysV.pdf) · [Technical reference](docs/SysV-TECHNICAL-REFERENCE.md) · [Migration status](MIGRATION_STATUS.md)
