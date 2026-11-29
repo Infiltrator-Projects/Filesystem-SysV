@@ -11,7 +11,7 @@
 #include <infiltratr/filesystem_module_v2.h>
 static int rd(void *c,uint64_t at,void *p,uint32_t n)
 {return pread(*(int*)c,p,n,(off_t)at)==(ssize_t)n?0:-1;}
-static int wr(void *c,uint64_t at,void *p,uint32_t n)
+static int wr(void *c,uint64_t at,const void *p,uint32_t n)
 {return pwrite(*(int*)c,p,n,(off_t)at)==(ssize_t)n?0:-1;}
 static int flush(void *c){return fsync(*(int*)c);}
 static void *alloc(void *c,size_t n){(void)c;return malloc(n);}
