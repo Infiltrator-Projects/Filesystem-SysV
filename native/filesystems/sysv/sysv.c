@@ -273,12 +273,36 @@ static int scan_ownership(Volume *v,unsigned strict)
  * This is distinct from block ownership, which cannot detect namespace
  * corruption even when every data block is allocated exactly once. */
 typedef struct {uint32_t refs,parent,dotdot;uint16_t mode,links;} Namespace;
+typedef struct {uint64_t offset;uint32_t hash;} NameSlot;
+static uint32_t name_hash(const char *name,uint32_t n)
+{
+    uint32_t h=2166136261u;
+    for(uint32_t i=0;i<n;i++){h^=(uint8_t)name[i];h*=16777619u;}
+    return h;
+}
+static int unique_name(Volume *v,const Tree *tree,NameSlot *table,size_t cap,
+                       uint64_t offset,const char *name,uint32_t n)
+{
+    uint32_t hash=name_hash(name,n);
+    size_t i=hash&(cap-1);
+    while(table[i].offset){
+        if(table[i].hash==hash){
+            uint64_t pos=table[i].offset-1;
+            char old[MAX_NAME+1];uint32_t id,len;
+            int rc=dir_record(v,tree,&pos,&id,old,&len);if(rc)return rc;
+            if(id&&len==n&&same(old,name,n))return IFS_FS_CORRUPT;
+        }
+        i=(i+1)&(cap-1);
+    }
+    table[i]=(NameSlot){offset+1,hash};
+    return IFS_FS_OK;
+}
 static int check_namespace(Volume *v)
 {
     size_t bytes=((size_t)v->inodes+1)*sizeof(Namespace);
     Namespace *ns=v->host.allocate(v->host.context,bytes);
     if(!ns)return IFS_FS_NO_MEMORY;
-    zero(ns,bytes);int rc=IFS_FS_OK;
+    zero(ns,bytes);int rc=IFS_FS_OK;NameSlot *names=NULL;
     for(uint32_t id=2;id<=v->inodes;id++){
         uint8_t raw[INODE];rc=rd(v,(uint64_t)2*v->block+(uint64_t)(id-1)*INODE,raw,INODE);if(rc)goto done;
         ns[id].mode=(uint16_t)u16(raw,v->be);ns[id].links=(uint16_t)u16(raw+2,v->be);
@@ -287,11 +311,18 @@ static int check_namespace(Volume *v)
         if((ns[id].mode&0170000u)!=0040000u)continue;
         Node dir;rc=inode(v,id,&dir);if(rc)goto done;
         unsigned dots=0,parents=0;
+        if(dir.tree.bytes/DIRENT>MAX_DIR_ENTRIES){rc=IFS_FS_UNSUPPORTED;goto done;}
+        size_t cap=4;while(cap<2*(dir.tree.bytes/DIRENT))cap*=2;
+        names=v->host.allocate(v->host.context,cap*sizeof(*names));
+        if(!names){rc=IFS_FS_NO_MEMORY;goto done;}
+        zero(names,cap*sizeof(*names));
         for(uint64_t at=0;at<dir.tree.bytes;){
+            uint64_t offset=at;
             if(cancel(v)){rc=IFS_FS_BUSY;goto done;}
             char name[MAX_NAME+1];uint32_t child,n;
             rc=dir_record(v,&dir.tree,&at,&child,name,&n);if(rc)goto done;
             if(!child)continue;
+            rc=unique_name(v,&dir.tree,names,cap,offset,name,n);if(rc)goto done;
             if(!ns[child].mode||!ns[child].links||
                ns[child].refs==UINT32_MAX){rc=IFS_FS_CORRUPT;goto done;}
             ns[child].refs++;
@@ -305,6 +336,7 @@ static int check_namespace(Volume *v)
                 ns[child].parent=id;
             }
         }
+        v->host.release(v->host.context,names);names=NULL;
         if(dots!=1||parents!=1){rc=IFS_FS_CORRUPT;goto done;}
     }
     if(ns[2].dotdot!=2||ns[2].parent){rc=IFS_FS_CORRUPT;goto done;}
@@ -321,23 +353,37 @@ static int check_namespace(Volume *v)
         }
     }
 done:
+    if(names)v->host.release(v->host.context,names);
     v->host.release(v->host.context,ns);return rc;
 }
-static int load_layout(Volume *v,const uint8_t *sb,int strict)
+static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocator_repair)
 {
     const Layout *l=&layouts[v->flavor];
     v->first=u16(sb,v->be);v->blocks=u32(sb+l->fsize,v->be);
     v->free_blocks=u32(sb+l->tfree,v->be);
     if(v->blocks>MAX_ZONES||v->first<=2||v->first>=v->blocks||
-       v->prefix>v->host.volume_bytes||v->blocks>(v->host.volume_bytes-v->prefix)/v->block||
-       (!v->recovery&&v->flavor!=SYSV_V7&&v->free_blocks>v->blocks-v->first))
+       v->prefix>v->host.volume_bytes||v->blocks>(v->host.volume_bytes-v->prefix)/v->block)
         return IFS_FS_CORRUPT;
     uint64_t inodes=(uint64_t)(v->first-2)*v->block/INODE;
-    if(inodes>(v->extended?65534u:65535u)||inodes<2||(!v->recovery&&
-       ((v->flavor!=SYSV_V7&&u16(sb+l->tinode,v->be)>inodes)||
-        u16(sb+l->ninode,v->be)>100)))return IFS_FS_CORRUPT;
+    if(inodes>(v->extended?65534u:65535u)||inodes<2)return IFS_FS_CORRUPT;
     v->inodes=(uint32_t)inodes;copy(v->label,sb+l->label,6);
-    int rc;
+    int rc=IFS_FS_OK;
+    if(!v->recovery){
+        if((v->flavor!=SYSV_V7&&(v->free_blocks>v->blocks-v->first||
+            u16(sb+l->tinode,v->be)>inodes))||u16(sb+l->ninode,v->be)>100)
+            rc=IFS_FS_CORRUPT;
+        else{
+            rc=load_free(v,sb);if(!rc)rc=root_check(v);
+            if(!rc&&(strict||allow_allocator_repair))rc=scan_ownership(v,1);
+            if(!rc&&(strict||allow_allocator_repair))rc=check_namespace(v);
+        }
+        if(rc!=IFS_FS_CORRUPT||!allow_allocator_repair)return rc;
+        /* A signed clean volume can have damaged allocator metadata.
+         * Only explicit writable mounts may attempt recovery, never probe.
+         * The full independent graph must be consistent before rebuilding. */
+        v->recovery=1;
+        if(v->free_map){v->host.release(v->host.context,v->free_map);v->free_map=NULL;}
+    }
     if(v->recovery){
         size_t mapbytes=(v->blocks+7u)/8;
         v->free_map=v->host.allocate(v->host.context,mapbytes);
@@ -352,14 +398,10 @@ static int load_layout(Volume *v,const uint8_t *sb,int strict)
                 v->free_map[b/8]|=(uint8_t)(1u<<(b%8));v->free_blocks++;
             }
         }
-    }else{
-        rc=load_free(v,sb);if(!rc)rc=root_check(v);
-        if(!rc&&strict)rc=scan_ownership(v,1);
-        if(!rc&&strict)rc=check_namespace(v);
     }
     return rc;
 }
-static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
+static int discover(const IfsFsHostRuntimeV2 *h,Volume *out,int allow_allocator_repair)
 {
     if(!ifs_fs_host_v2_valid(h))return IFS_FS_INVALID;
     Volume v={0};size_t n=h->structure_bytes;if(n>sizeof(v.host))n=sizeof(v.host);
@@ -406,12 +448,12 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
         if(v.extended&&!r4)return IFS_FS_UNSUPPORTED;
         v.r4=(unsigned)r4;v.flavor=r4?SYSV_R4:SYSV_R2;
         v.variant=v.extended?10u+v.be:(r4?3u:1u)+v.be;
-        rc=load_layout(&v,sb,v.prefix!=0);
+        rc=load_layout(&v,sb,v.prefix!=0,allow_allocator_repair);
     }else if((same(sb+484,"noname",6)||same(sb+484,"xxxxx ",6))&&
              (same(sb+490,"nopack",6)||same(sb+490,"xxxxx\n",6))){
         v.flavor=SYSV_COHERENT;v.be=2;v.block=512;v.variant=7;
         v.recovery=sb[layouts[v.flavor].dirty]!=0;
-        rc=load_layout(&v,sb,1);
+        rc=load_layout(&v,sb,1,allow_allocator_repair);
     }else{
         uint8_t xenix[1024];int found=0;
         if(h->volume_bytes>=2048){
@@ -425,7 +467,7 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
             if(u32(xenix+1020,v.be)!=2)return IFS_FS_UNSUPPORTED;
             v.flavor=SYSV_XENIX;v.super_at=1024;v.block=1024;v.variant=8+v.be;
             v.recovery=xenix[644]!=0x46;
-            rc=load_layout(&v,xenix,1);
+            rc=load_layout(&v,xenix,1,allow_allocator_repair);
         }else{
             /* V7 lacks a signature. Require a unique complete native
              * ownership and namespace graph in exactly one byte order.
@@ -438,7 +480,7 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
                 if(sb[layouts[SYSV_V7].dirty]>1)continue;
                 /* Explicit repair remains separate from discovery; a
                  * unique complete graph is required even on dirty V7. */
-                int trial=load_layout(&candidate,sb,1);
+                int trial=load_layout(&candidate,sb,1,0);
                 if(!trial){matches++;if(matches==1)winner=candidate;else dispose(&candidate);}
                 else{dispose(&candidate);if(trial==IFS_FS_NO_MEMORY||trial==IFS_FS_IO_ERROR||trial==IFS_FS_BUSY){
                     if(matches)dispose(&winner);
@@ -458,7 +500,7 @@ static void info(const Volume *v,IfsFsVolumeInfoV2 *o)
 {*o=(IfsFsVolumeInfoV2){.structure_bytes=sizeof(*o),.variant=v->variant,.max_name_bytes=name_limit(v),
 .block_bytes=v->block,.total_bytes=(uint64_t)v->blocks*v->block,.free_bytes=(uint64_t)v->free_blocks*v->block};}
 static int probe_impl(const IfsFsHostRuntimeV2 *h,uint32_t *variant)
-{if(!variant)return IFS_FS_INVALID;*variant=0;Volume v={0};int rc=discover(h,&v);if(!rc)*variant=v.variant;dispose(&v);return rc;}
+{if(!variant)return IFS_FS_INVALID;*variant=0;Volume v={0};int rc=discover(h,&v,0);if(!rc)*variant=v.variant;dispose(&v);return rc;}
 static int mount_impl(const IfsFsHostRuntimeV2 *h,void **out,IfsFsVolumeInfoV2 *o)
 {
     if(!out||!o||o->structure_bytes<sizeof(*o))return IFS_FS_INVALID;
@@ -468,7 +510,7 @@ static int mount_impl(const IfsFsHostRuntimeV2 *h,void **out,IfsFsVolumeInfoV2 *
 #endif
     unsigned i=0;while(i<SLOTS&&slots[i].token)++i;
     if(i==SLOTS||generation==UINTPTR_MAX)return IFS_FS_BUSY;
-    int rc=discover(h,&slots[i]);if(rc)return rc;
+    int rc=discover(h,&slots[i],!(h->capabilities&IFS_FS_HOST_READ_ONLY));if(rc)return rc;
     if(slots[i].recovery&&(h->capabilities&IFS_FS_HOST_READ_ONLY)){dispose(&slots[i]);return IFS_FS_UNSUPPORTED;}
     if(!(h->capabilities&IFS_FS_HOST_READ_ONLY)){
         rc=scan_ownership(&slots[i],1);if(!rc)rc=check_namespace(&slots[i]);
@@ -1301,7 +1343,12 @@ static int repair_impl(void *handle,uint32_t flags,uint64_t *repairs)
         if(!u16(raw,v->be)&&!u16(raw+2,v->be)){total++;if(n<100)p16(sb+off+2*n++,id,v->be);}
     }
     p16(sb+l->ninode,n,v->be);p16(sb+l->tinode,total,v->be);
-    v->stale=1;rc=build_free(v,sb);if(!rc)rc=flush(v);
+    uint8_t dirty[1024];copy(dirty,sb,l->bytes);
+    if(v->flavor<=SYSV_R4)p32(dirty+l->dirty,v->r4?SYSV_ACTIVE-u32(dirty+l->time,v->be):0,v->be);
+    else dirty[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0:1);
+    v->stale=1;rc=wr(v,v->super_at,dirty,l->bytes);if(!rc)rc=flush(v);
+    if(!rc)rc=build_free(v,sb);
+    if(!rc)rc=flush(v);
     if(!rc){
         if(v->flavor<=SYSV_R4)p32(sb+l->dirty,v->r4?UINT32_C(0x7c269d38)-u32(sb+l->time,v->be):UINT32_C(0xcb096f43),v->be);
         else sb[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0x46:0);
