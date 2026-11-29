@@ -1,0 +1,111 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Forensic read-only extractor for original ISC installation media.
+ * No part of this tool is linked into the production filesystem.
+ * Only bounded original inode extents and plausible COFF file
+ * headers are copied to the disposable evidence directory. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static uint32_t u16(const unsigned char *p){return p[0]|(uint32_t)p[1]<<8;}
+static uint32_t u24(const unsigned char *p){return u16(p)|(uint32_t)p[2]<<16;}
+static uint32_t u32(const unsigned char *p){return u16(p)|u16(p+2)<<16;}
+static int has(const unsigned char *p,size_t n,const char *needle)
+{
+    size_t l=strlen(needle);
+    for(size_t i=0;i+l<=n;i++)if(!memcmp(p+i,needle,l))return 1;
+    return 0;
+}
+static void save(const char *prefix,unsigned id,const unsigned char *p,size_t n)
+{
+    char out[512];int len=snprintf(out,sizeof out,"%s-%u.bin",prefix,id);
+    if(len<0||(size_t)len>=sizeof out)return;
+    FILE *f=fopen(out,"wb");if(!f)return;
+    if(fwrite(p,1,n,f)!=n)fprintf(stderr,"short evidence write\n");
+    fclose(f);
+}
+static uint32_t zone(const unsigned char *p,uint32_t blocks,uint32_t b,uint32_t first,
+                     const unsigned char *ino,uint32_t i)
+{
+    if(i<10)return u24(ino+12+3*i);
+    i-=10;uint32_t fan=b/4,span=fan;
+    unsigned depth=1;
+    while(depth<3&&i>=span){i-=span;span*=fan;depth++;}
+    if(i>=span)return 0;
+    uint32_t z=u24(ino+12+3*(9+depth));
+    while(depth--){
+        if(z<first||z>=blocks)return 0;
+        span/=fan;z=u32(p+(size_t)z*b+(i/span)*4);i%=span;
+    }
+    return z;
+}
+static void fs(const unsigned char *p,size_t n,const char *prefix,size_t base)
+{
+    const unsigned char *sb=p+512;
+    uint32_t first=u16(sb),blocks=u32(sb+4),type=u32(sb+508);
+    if(type<1||type>3)return;
+    uint32_t b=256u<<type;
+    if(first<3||first>=blocks||blocks>n/b)return;
+    printf("ISC filesystem base=%zu magic=%08x type=%u first=%u blocks=%u\n",base,u32(sb+504),type,first,blocks);
+    for(uint32_t id=1;id<=(first-2)*b/64;id++){
+        const unsigned char *ino=p+2*b+(id-1)*64;
+        uint32_t mode=u16(ino)&0170000u,len=u32(ino+8);
+        if(mode!=0100000u&&mode!=0040000u)continue;
+        if(!len||len>n||len>8u*1024u*1024u)continue;
+        unsigned char *data=calloc(1,len);if(!data)return;
+        int ok=1;
+        for(uint32_t off=0;off<len;off+=b){
+            uint32_t z=zone(p,blocks,b,first,ino,off/b),take=len-off;
+            if(take>b)take=b;
+            if(z<first||z>=blocks){ok=0;break;}
+            memcpy(data+off,p+(size_t)z*b,take);
+        }
+        if(ok&&(has(data,len,"s5l")||has(data,len,"S5L")||has(data,len,"S51K"))){
+            printf("ISC inode %u mode=%o size=%u signature=%04x\n",id,mode,len,u16(data));
+            save(prefix,id,data,len);
+        }
+        if(ok&&mode==0040000u&&id==2){
+            printf("ISC root directory first 128 bytes: ");
+            for(unsigned j=0;j<len&&j<128;j++)printf("%02x",data[j]);
+            puts("");
+        }
+        free(data);
+    }
+}
+int main(int argc,char **argv)
+{
+    if(argc!=3)return 1;
+    FILE *f=fopen(argv[1],"rb");if(!f)return 1;
+    if(fseek(f,0,SEEK_END))return 1;
+    long end=ftell(f);if(end<1024||end>64*1024*1024)return 1;
+    rewind(f);size_t n=(size_t)end;
+    unsigned char *p=malloc(n);if(!p)return 1;
+    if(fread(p,1,n,f)!=n||fclose(f)){free(p);return 1;}
+    for(size_t i=0;i+1024<=n;i+=512){
+        uint32_t magic=u32(p+i+1016);
+        if((magic&0xffffff00u)==0xfd187e00u)fs(p+i,n-i,argv[2],i);
+    }
+    /* Original boot media may carry uncompressed i386 COFF images
+     * outside the filesystem. Check the header and bounded sections. */
+    for(size_t i=0;i+20<n;i+=512){
+        const unsigned char *q=p+i;
+        if(u16(q)!=0x14c)continue;
+        uint32_t sections=u16(q+2),sym=u32(q+8),count=u32(q+12),opt=u16(q+16);
+        if(!sections||sections>32||opt>256||20+opt+sections*40>n-i)continue;
+        size_t len=20+opt+sections*40;
+        for(unsigned j=0;j<sections;j++){
+            const unsigned char *h=q+20+opt+j*40;
+            uint32_t off=u32(h+20),size=u32(h+16);
+            if(off&&off<=n-i&&size<=n-i-off&&off+size>len)len=off+size;
+        }
+        if(sym&&sym<n-i&&count<100000&&count*18u<n-i-sym){
+            size_t e=sym+count*18u;
+            if(e+4<=n-i&&u32(q+e)<=n-i-e&&e+u32(q+e)>len)len=e+u32(q+e);
+        }
+        if(has(q,len,"s5l")||has(q,len,"S5L")){
+            printf("ISC COFF candidate offset=%zu size=%zu sections=%u symbols=%u\n",i,len,sections,count);
+            save(argv[2],1000000u+(unsigned)i,q,len);
+        }
+    }
+    free(p);return 0;
+}

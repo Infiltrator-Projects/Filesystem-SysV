@@ -69,6 +69,24 @@ jobs:
               cat build/isc-evidence/matches
             fi
           done
+      - name: Extract ISC original filesystem routines (research only)
+        continue-on-error: true
+        run: |
+          set -eu
+          cc -std=c11 -Wall -Wextra -Werror tests/isc_evidence.c -o build/isc_evidence
+          dir='build/isc-evidence/411/sun interactive unix 4.1.1'
+          mkdir -p build/isc-binaries
+          build/isc_evidence "$dir/boot_install.dd" build/isc-binaries/boot
+          build/isc_evidence "$dir/core_1_of_2.dd" build/isc-binaries/core
+          for f in build/isc-binaries/*; do
+            test -f "$f" || continue
+            file "$f"
+            strings -a "$f" | grep -Ei 's5l|ldirect|long.?name' | head -n 50 || :
+            objdump -t "$f" 2>/dev/null | grep -Ei 's5l|ldirect' | head -n 100 || :
+            if objdump -t "$f" 2>/dev/null | grep -qi 's5l'; then
+              objdump -d "$f" 2>/dev/null | sed -n '/<.*s5l.*>:/,+100p' | head -n 1100 || :
+            fi
+          done
       - name: Independent original V7 image exchange (test only)
         run: |
           set -eu
