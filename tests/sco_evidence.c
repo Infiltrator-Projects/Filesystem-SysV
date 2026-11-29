@@ -77,6 +77,25 @@ int main(int argc,char **argv)
         compare(p+base,sb,blocks,block);
         printf("SCO candidate: base=%zu block=%u blocks=%u first=%u nfree=%u free=%u\n",base,block,blocks,le32(sb)&65535u,le32(sb+8)&65535u,le32(sb+432));
         dump(sb,512);
+        /* SCO documentation identifies the root intent-log file, but
+         * not its record encoding. Dump the candidate inode descriptors
+         * and bounded direct-block contents without interpreting them
+         * as committed or replayable transactions. */
+        uint32_t ninodes=((le32(sb)&65535u)-2)*block/64;
+        for(unsigned field=472;field<500;field+=4){
+            uint32_t id=le32(sb+field);
+            if(id<3||id>ninodes)continue;
+            const unsigned char *ino=p+base+2*block+(id-1)*64;
+            if(((ino[0]|ino[1]<<8)&0170000u)!=0100000u)continue;
+            printf("SCO log candidate field=%u inode=%u size=%u\n",field,id,le32(ino+8));
+            dump(ino,64);
+            for(unsigned i=0;i<10;i++){
+                uint32_t z=le32(ino+12+3*i)&0xffffffu;
+                if(z<(le32(sb)&65535u)||z>=blocks)continue;
+                printf("SCO log candidate inode=%u direct=%u zone=%u\n",id,i,z);
+                dump(p+base+(size_t)z*block,block);
+            }
+        }
         /* SCO's published filsys header places the FFS cluster fields
          * after fname/fpack. Record all candidate references without
          * assuming which are disk addresses or bitmap contents. */

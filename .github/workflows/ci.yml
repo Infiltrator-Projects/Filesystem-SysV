@@ -48,6 +48,27 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror tests/sco_evidence.c -o build/sco_evidence
           build/sco_evidence build/sco-btld.img
           build/vintage_media ./build/SYSV.so build/sco-btld.img sco
+      - name: Locate original ISC long-directory format evidence (research only)
+        continue-on-error: true
+        run: |
+          set -eu
+          mkdir -p build/isc-evidence
+          base=https://raw.githubusercontent.com/cspjst/PC-IX/59dc99f40b7b2f700a5164603c780bc879f18c24
+          curl -fLsS --retry 2 --max-time 60 "$base/sun%20interactive%20unix%204.1.1-20180707T082136Z-001.zip" -o build/isc-evidence/isc411.zip
+          curl -fLsS --retry 2 --max-time 60 "$base/pcix-interactive-unix-3.2.tar.gz" -o build/isc-evidence/isc32.tar.gz
+          sha256sum build/isc-evidence/isc*
+          unzip -l build/isc-evidence/isc411.zip | head -n 120
+          tar -tzf build/isc-evidence/isc32.tar.gz | head -n 120
+          mkdir build/isc-evidence/411 build/isc-evidence/32
+          unzip -q build/isc-evidence/isc411.zip -d build/isc-evidence/411
+          tar --no-same-owner --no-same-permissions -xzf build/isc-evidence/isc32.tar.gz -C build/isc-evidence/32
+          find build/isc-evidence/411 build/isc-evidence/32 -type f -print0 | xargs -0 file | head -n 150
+          find build/isc-evidence/411 build/isc-evidence/32 -type f -size -64M -print0 | while IFS= read -r -d '' img; do
+            if strings -a "$img" | grep -Eim 4 's5l(dir|fs|name)|s5l_dir|S5L_MAGIC|struct (ldirect|s5ldirect)|s5l.*(directory|filsys)' > build/isc-evidence/matches; then
+              printf 'ISC match: %s\n' "$img"
+              cat build/isc-evidence/matches
+            fi
+          done
       - name: Independent original V7 image exchange (test only)
         run: |
           set -eu
