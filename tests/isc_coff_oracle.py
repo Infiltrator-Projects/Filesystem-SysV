@@ -159,11 +159,12 @@ def main():
     dec=next((p for p in objects if p.stat().st_size==6464 and p.read_bytes()[:4]==b"\x4c\x01\x04\x00"),None)
     if not dec:raise RuntimeError("original decompressor not recovered")
     # Source media inode numbers fixed by the pinned original image.
-    for suffix in ("-358.bin","-354.bin","-360.bin","-357.bin"):
+    for suffix in ("-358.bin","-354.bin","-360.bin","-357.bin","-133.bin"):
         for p in objects:
             if not p.name.endswith(suffix):continue
             data=p.read_bytes()
             if len(data)<16 or u32(data,0)>8<<20 or u32(data,0)<len(data):continue
+            if suffix=="-133.bin" and u32(data,0)!=0x7145:continue
             if suffix=="-358.bin" and u32(data,0)!=1202:continue
             if suffix=="-354.bin" and u32(data,0)!=3203:continue
             print("ISC decode candidate",p.name,len(data),"expected",u32(data,0))
@@ -180,6 +181,40 @@ def main():
                             if any(x in line.lower() for x in ("struct","define","d_","s_type","s_magic","short","char","long","ino_t","ushort","direct")):
                                 print("ISC HEADER FACT",line)
                     break
+    # Inspect the exact original S5L kernel object, not the S5XI header.
+    import subprocess
+    for q in root.glob("*-133.decoded"):
+        b=q.read_bytes()
+        if len(b)!=0x7145:continue
+        print("ISC DRIVER",q.name,b[:20].hex())
+        n,opt=u16(b,2),u16(b,16)
+        sym,count=u32(b,8),u32(b,12)
+        st=sym+18*count
+        sections=[]
+        for j in range(n):
+            h=20+opt+40*j
+            sections.append((b[h:h+8].split(b"\0")[0],u32(b,h+12),u32(b,h+16),u32(b,h+20)))
+        symbols=[]
+        i=0
+        while i<count:
+            p=sym+i*18
+            if u32(b,p)==0:
+                a=st+u32(b,p+4)
+                name=b[a:b.index(b"\0",a)].decode("ascii","replace")
+            else:name=b[p:p+8].split(b"\0")[0].decode("ascii","replace")
+            val,sec=u32(b,p+8),u16(b,p+12)
+            if sec and sec<=n and sections[sec-1][0]==b".text":symbols.append((val,name,sec))
+            i+=1+b[p+17]
+        print("ISC DRIVER SYMBOLS",symbols)
+        for val,name,sec in symbols:
+            if not any(x in name.lower() for x in ("dir","name","search","enter","lookup","long","slot")):continue
+            _,base,size,off=sections[sec-1]
+            stop=min((v for v,k,c in symbols if c==sec and v>val),default=base+size)
+            if stop<=val or stop-val>12000:continue
+            f=root/"s5l-text.tmp"
+            f.write_bytes(b[off:off+size])
+            print("ISC DRIVER ROUTINE",name,hex(val),hex(stop))
+            print(subprocess.check_output(["objdump","-D","-b","binary","-m","i386","--adjust-vma="+str(base),"--start-address="+str(val),"--stop-address="+str(stop),str(f)],text=True))
     # The original formatter was recovered from the core disk. Query
     # its own command syntax, then use only a disposable virtual disk.
     for q in root.glob("*.decoded"):
