@@ -19,7 +19,8 @@ typedef struct {
     IfsFsHostRuntimeV2 host;
     uint32_t block,blocks,inodes,first,free_blocks,variant;
     unsigned be,r4;
-    uint8_t *free_map;
+    uint8_t *free_map,*owned;
+    unsigned stale;
     char label[7];
     uintptr_t token;
 } Volume;
@@ -45,7 +46,7 @@ static int free_zone(const Volume *v,uint32_t b)
 static int usable(const Volume *v,uint32_t b)
 {return b>=v->first&&b<v->blocks&&!free_zone(v,b);}
 static void dispose(Volume *v)
-{if(v->free_map)v->host.release(v->host.context,v->free_map);zero(v,sizeof(*v));}
+{if(v->free_map)v->host.release(v->host.context,v->free_map);if(v->owned)v->host.release(v->host.context,v->owned);zero(v,sizeof(*v));}
 static int tree_valid(const Volume *v,const Tree *t)
 {
     uint64_t fan=v->block/4,cap=10+fan+fan*fan+fan*fan*fan;
@@ -152,6 +153,59 @@ static int load_free(Volume *v,const uint8_t *sb)
     }
     return total==v->free_blocks?IFS_FS_OK:IFS_FS_CORRUPT;
 }
+/* Walk each nonzero direct and indirect pointer exactly once, even for
+ * huge sparse files. The ownership bitmap detects cross-inode aliases
+ * as well as cycles and claims on allocator-owned blocks. */
+static int claim(Volume *v,uint32_t b,unsigned depth,uint64_t valid)
+{
+    if(!b)return IFS_FS_OK;
+    if(!valid||!usable(v,b)||(v->owned[b/8]&(1u<<(b%8))))return IFS_FS_CORRUPT;
+    v->owned[b/8]|=(uint8_t)(1u<<(b%8));
+    if(!depth)return IFS_FS_OK;
+    if(cancel(v))return IFS_FS_BUSY;
+    uint8_t data[MAX_BLOCK];int rc=rd(v,(uint64_t)b*v->block,data,v->block);if(rc)return rc;
+    uint32_t fan=v->block/4;uint64_t span=1;
+    for(unsigned j=1;j<depth;j++)span*=fan;
+    for(unsigned i=0;i<fan;i++){
+        uint32_t child=u32(data+4*i,v->be);
+        uint64_t off=(uint64_t)i*span,n=valid>off?valid-off:0;
+        if(n>span)n=span;
+        rc=claim(v,child,depth-1,n);if(rc)return rc;
+    }
+    return IFS_FS_OK;
+}
+static int scan_ownership(Volume *v,unsigned strict)
+{
+    size_t bytes=(v->blocks+7u)/8;
+    if(!v->owned){v->owned=v->host.allocate(v->host.context,bytes);if(!v->owned)return IFS_FS_NO_MEMORY;}
+    zero(v->owned,bytes);
+    for(uint32_t id=1;id<=v->inodes;id++){
+        if(cancel(v))return IFS_FS_BUSY;
+        uint8_t raw[INODE];int rc=rd(v,(uint64_t)2*v->block+(uint64_t)(id-1)*INODE,raw,INODE);if(rc)return rc;
+        uint32_t mode=u16(raw,v->be),links=u16(raw+2,v->be);
+        if(!mode&&!links)continue;
+        if(!mode||!links)return IFS_FS_CORRUPT;
+        unsigned type=mode&0170000u;
+        /* Device nodes store an encoded device number, not block
+         * addresses. FIFO/socket inodes do not own file data. */
+        if(type==0020000u||type==0060000u||type==0010000u||type==0140000u)continue;
+        if(type!=0100000u&&type!=0040000u&&type!=0120000u)return IFS_FS_UNSUPPORTED;
+        uint64_t remaining=((uint64_t)u32(raw+8,v->be)+v->block-1)/v->block;
+        uint64_t fan=v->block/4,span=1;
+        for(unsigned i=0;i<13;i++){
+            unsigned depth=i<10?0:i-9;
+            if(depth)span*=fan;
+            uint64_t count=remaining<span?remaining:span;
+            uint32_t ptr=u24(raw+12+3*i,v->be);
+            rc=claim(v,ptr,depth,count);if(rc)return rc;
+            remaining-=count;
+        }
+        if(remaining)return IFS_FS_CORRUPT;
+    }
+    if(strict)for(uint32_t b=v->first;b<v->blocks;b++)
+        if(!free_zone(v,b)&&!(v->owned[b/8]&(1u<<(b%8))))return IFS_FS_CORRUPT;
+    return IFS_FS_OK;
+}
 static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
 {
     if(!ifs_fs_host_v2_valid(h))return IFS_FS_INVALID;
@@ -186,7 +240,7 @@ static void info(const Volume *v,IfsFsVolumeInfoV2 *o)
 {*o=(IfsFsVolumeInfoV2){.structure_bytes=sizeof(*o),.variant=v->variant,.max_name_bytes=MAX_NAME,
 .block_bytes=v->block,.total_bytes=(uint64_t)v->blocks*v->block,.free_bytes=(uint64_t)v->free_blocks*v->block};}
 static int probe_impl(const IfsFsHostRuntimeV2 *h,uint32_t *variant)
-{if(!variant)return IFS_FS_INVALID;Volume v={0};int rc=discover(h,&v);if(!rc)*variant=v.variant;dispose(&v);return rc;}
+{if(!variant)return IFS_FS_INVALID;*variant=0;Volume v={0};int rc=discover(h,&v);if(!rc)*variant=v.variant;dispose(&v);return rc;}
 static int mount_impl(const IfsFsHostRuntimeV2 *h,void **out,IfsFsVolumeInfoV2 *o)
 {
     if(!out||!o||o->structure_bytes<sizeof(*o))return IFS_FS_INVALID;
@@ -283,6 +337,159 @@ static int label_impl(void *p,char *out,uint32_t cap,uint32_t *n)
     if(cap<=len)return IFS_FS_NO_SPACE;
     copy(out,v->label,len);out[len]=0;*n=len;return IFS_FS_OK;
 }
+static int check_impl(void *p,uint32_t flags,uint64_t *errors)
+{
+    Volume *v=mounted(p);if(!v||!errors||flags)return IFS_FS_INVALID;
+    *errors=0;int rc=scan_ownership(v,1);if(rc==IFS_FS_CORRUPT)*errors=1;return rc;
+}
+static unsigned zone_state(Volume *v,uint64_t at,uint64_t *end)
+{
+    uint64_t limit=(uint64_t)v->blocks*v->block;
+    if(at>=limit){*end=v->host.volume_bytes;return IFS_FS_SPACE_RESERVED;}
+    uint32_t b=(uint32_t)(at/v->block);*end=(uint64_t)(b+1)*v->block;
+    if(b<v->first)return IFS_FS_SPACE_RESERVED;
+    if(free_zone(v,b))return IFS_FS_SPACE_FREE;
+    if(v->owned[b/8]&(1u<<(b%8)))return IFS_FS_SPACE_ALLOCATED;
+    return IFS_FS_SPACE_UNKNOWN;
+}
+static int allocation_impl(void *p,uint64_t at,IfsFsAllocationRangeV2 *out,uint32_t cap,uint32_t *written)
+{
+    if(!written)return IFS_FS_INVALID;
+    *written=0;Volume *v=mounted(p);
+    if(!v||!out||!cap||at>v->host.volume_bytes)return IFS_FS_INVALID;
+    if(at==v->host.volume_bytes)return IFS_FS_END;
+    int rc=scan_ownership(v,0);if(rc)return rc;
+    while(at<v->host.volume_bytes&&*written<cap){
+        uint64_t end;unsigned state=zone_state(v,at,&end);
+        while(end<v->host.volume_bytes){
+            uint64_t next;if(zone_state(v,end,&next)!=state)break;end=next;
+        }
+        out[(*written)++]=(IfsFsAllocationRangeV2){at,end-at,state,0};at=end;
+    }
+    return IFS_FS_OK;
+}
+static int map_impl(void *p,const char *path,uint64_t first,IfsFsExtentV2 *out,uint32_t cap,uint32_t *written)
+{
+    if(!written)return IFS_FS_INVALID;
+    *written=0;Volume *v=mounted(p);if(!v||!out||!cap)return IFS_FS_INVALID;
+    Entry e;int rc=resolve(v,path,&e);if(rc)return rc;
+    if(e.node.type!=IFS_FS_ENTRY_FILE)return IFS_FS_UNSUPPORTED;
+    uint64_t count=(e.node.tree.bytes+v->block-1)/v->block,index=0;
+    /* The ABI has no hole flag; do not report fictional physical offsets. */
+    for(uint64_t i=0;i<count;i++){
+        uint32_t b;rc=physical(v,&e.node.tree,i,&b);if(rc)return rc;
+        if(!b)return IFS_FS_UNSUPPORTED;
+    }
+    for(uint64_t i=0;i<count;){
+        uint32_t b;rc=physical(v,&e.node.tree,i,&b);if(rc){*written=0;return rc;}
+        uint64_t j=i+1;
+        for(;j<count;j++){
+            uint32_t next;rc=physical(v,&e.node.tree,j,&next);if(rc){*written=0;return rc;}
+            if(next!=b+j-i)break;
+        }
+        if(index++>=first&&*written<cap){
+            uint64_t end=j*v->block;if(end>e.node.tree.bytes)end=e.node.tree.bytes;
+            out[(*written)++]=(IfsFsExtentV2){i*v->block,(uint64_t)b*v->block,end-i*v->block,0,0};
+        }
+        i=j;
+    }
+    return *written?IFS_FS_OK:IFS_FS_END;
+}
+#ifndef IFS_BOOT_FIRMWARE
+static void p16(uint8_t *p,uint32_t n,unsigned be){p[be?0:1]=(uint8_t)(n>>8);p[be?1:0]=(uint8_t)n;}
+static void p32(uint8_t *p,uint32_t n,unsigned be){p16(p+(be?0:2),n>>16,be);p16(p+(be?2:0),n,be);}
+static void p24(uint8_t *p,uint32_t n,unsigned be){p[be?0:2]=(uint8_t)(n>>16);p[1]=(uint8_t)(n>>8);p[be?2:0]=(uint8_t)n;}
+static int wr(const Volume *v,uint64_t at,const void *p,uint32_t n)
+{return ifs_fs_host_write_bytes_v2(&v->host,at,p,n);}
+static int flush(const Volume *v){return v->host.flush(v->host.context)?IFS_FS_IO_ERROR:IFS_FS_OK;}
+/* Rebuild the canonical stacked free-list cache: when the cache fills,
+ * the next free zone stores the previous cache and becomes its successor.
+ * The terminal zero entry is not itself a free block. */
+static int build_free(Volume *v,uint8_t sb[512])
+{
+    uint8_t cache[FREE_CACHE*4],raw[MAX_BLOCK];zero(cache,sizeof(cache));
+    unsigned count=1;uint32_t total=0;
+    for(uint32_t b=v->blocks;b>v->first;){
+        --b;if(!free_zone(v,b))continue;
+        if(count==FREE_CACHE){
+            zero(raw,v->block);p16(raw,count,v->be);copy(raw+(v->r4?4:2),cache,count*4);
+            int rc=wr(v,(uint64_t)b*v->block,raw,v->block);if(rc)return rc;
+            zero(cache,sizeof(cache));count=0;
+        }
+        p32(cache+4*count++,b,v->be);total++;
+    }
+    p16(sb+(v->r4?8:6),count,v->be);
+    copy(sb+(v->r4?12:8),cache,sizeof(cache));
+    p32(sb+(v->r4?432:426),total,v->be);v->free_blocks=total;
+    return IFS_FS_OK;
+}
+static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *label,uint32_t flags)
+{
+    if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
+    if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
+    if(variant<1||variant>4)return IFS_FS_UNSUPPORTED;
+    /* A 1 KiB block is the default format profile for both releases.
+     * Existing 512 and 2048 byte media are still independently readable. */
+    if(h->volume_bytes%1024||h->volume_bytes/1024<32||h->volume_bytes/1024>MAX_ZONES)return IFS_FS_INVALID;
+    unsigned len=0;if(label)while(label[len]&&len<7)len++;
+    if(len>6)return IFS_FS_INVALID;
+    for(unsigned i=0;i<SLOTS;i++)if(slots[i].token)return IFS_FS_BUSY;
+    Volume v={.host=*h,.block=1024,.blocks=(uint32_t)(h->volume_bytes/1024),
+        .be=(variant-1)%2,.r4=variant>=3};
+    uint32_t inode_blocks=v.blocks/32;
+    if(!inode_blocks)inode_blocks=1;
+    if(inode_blocks>4095)inode_blocks=4095;
+    v.first=2+inode_blocks;v.inodes=inode_blocks*16;
+    v.free_map=h->allocate(h->context,(v.blocks+7u)/8);
+    if(!v.free_map)return IFS_FS_NO_MEMORY;
+    zero(v.free_map,(v.blocks+7u)/8);
+    for(uint32_t b=v.first+1;b<v.blocks;b++)v.free_map[b/8]|=(uint8_t)(1u<<(b%8));
+    uint8_t sb[512],data[MAX_BLOCK];zero(sb,sizeof(sb));zero(data,sizeof(data));
+    int rc=wr(&v,512,sb,sizeof(sb));if(!rc)rc=flush(&v);
+    for(uint32_t b=2;!rc&&b<v.first;b++){
+        zero(data,v.block);
+        if(b==2){
+            /* Inode 1 is the reserved bad-block inode; root is inode 2. */
+            p16(data,0100000u,v.be);p16(data+2,1,v.be);
+            uint8_t *root=data+INODE;p16(root,0040755u,v.be);p16(root+2,2,v.be);
+            p32(root+8,2*DIRENT,v.be);p24(root+12,v.first,v.be);
+        }
+        rc=wr(&v,(uint64_t)b*v.block,data,v.block);
+    }
+    if(!rc){
+        zero(data,v.block);p16(data,2,v.be);data[2]='.';
+        p16(data+DIRENT,2,v.be);data[DIRENT+2]='.';data[DIRENT+3]='.';
+        rc=wr(&v,(uint64_t)v.first*v.block,data,v.block);
+    }
+    if(!rc)rc=build_free(&v,sb);
+    if(!rc)rc=flush(&v);
+    if(!rc){
+        p16(sb,v.first,v.be);p32(sb+(v.r4?4:2),v.blocks,v.be);
+        unsigned n=v.inodes-2<100?v.inodes-2:100;
+        p16(sb+(v.r4?212:208),n,v.be);
+        for(unsigned i=0;i<n;i++)p16(sb+(v.r4?216:210)+2*i,i+3,v.be);
+        p16(sb+(v.r4?436:430),v.inodes-2,v.be);
+        if(label)copy(sb+(v.r4?440:432),label,len);
+        uint32_t now=v.r4?1000000000u:300000000u;
+        p32(sb+420,now,v.be);
+        p32(sb+500,v.r4?UINT32_C(0x7c269d38)-now:UINT32_C(0xcb096f43),v.be);
+        p32(sb+504,MAGIC,v.be);p32(sb+508,2,v.be);
+        rc=wr(&v,512,sb,sizeof(sb));if(!rc)rc=flush(&v);
+    }
+    dispose(&v);return rc;
+}
+static int profile(IfsFsFormatProfileV2 *p)
+{
+    if(!p||p->structure_bytes<sizeof(*p))return IFS_FS_INVALID;
+    *p=(IfsFsFormatProfileV2){.structure_bytes=sizeof(*p),
+      .flags=IFS_FS_FORMAT_ACCEPTS_LABEL|IFS_FS_FORMAT_REQUIRE_CHECK,.format_variant=3,.probe_variant=3,
+      .exact_block_bytes=1024,.layout=IFS_FS_LAYOUT_MULTI_EXTENT,.minimum_bytes=32768,
+      .recommended_bytes=1048576,.maximum_bytes=(uint64_t)MAX_ZONES*1024};
+    return IFS_FS_OK;
+}
+static const IfsFsFormatProfileOpsV2 format_profile={
+ .header={2,sizeof(IfsFsFormatProfileOpsV2),IFS_FS_GROUP_FORMAT_PROFILE,0,IFS_FS_FORMAT_PROFILE_DEFAULT},.get_default=profile};
+#endif
 #define WRAP(name,args,call) static int name args{if(!enter())return IFS_FS_BUSY;return leave(call);}
 WRAP(probe,(const IfsFsHostRuntimeV2 *h,uint32_t *v),probe_impl(h,v))
 WRAP(mount,(const IfsFsHostRuntimeV2 *h,void **p,IfsFsVolumeInfoV2 *o),mount_impl(h,p,o))
@@ -294,18 +501,42 @@ WRAP(readlink_path,(void *p,const char *s,char *b,uint32_t c,uint32_t *n),readli
 WRAP(query,(void *p,IfsFsVolumeInfoV2 *o),query_impl(p,o))
 WRAP(metadata,(void *p,const char *s,IfsFsMetadataV2 *o),metadata_impl(p,s,o))
 WRAP(label_path,(void *p,char *s,uint32_t c,uint32_t *n),label_impl(p,s,c,n))
+WRAP(check,(void *p,uint32_t f,uint64_t *e),check_impl(p,f,e))
+WRAP(allocation,(void *p,uint64_t at,IfsFsAllocationRangeV2 *o,uint32_t c,uint32_t *n),allocation_impl(p,at,o,c,n))
+WRAP(map,(void *p,const char *s,uint64_t f,IfsFsExtentV2 *o,uint32_t c,uint32_t *n),map_impl(p,s,f,o,c,n))
+#ifndef IFS_BOOT_FIRMWARE
+WRAP(format,(const IfsFsHostRuntimeV2 *h,uint32_t v,const char *l,uint32_t f),format_impl(h,v,l,f))
+#endif
 static const IfsFsCoreOpsV2 core={
  .header={2,sizeof(core),IFS_FS_GROUP_CORE,0,IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|IFS_FS_CORE_STAT|IFS_FS_CORE_LIST|IFS_FS_CORE_READ},
  .probe=probe,.mount=mount,.unmount=unmount,.stat=stat_path,.directory_entry=list_path,.read=read_path};
-static const IfsFsVolumeOpsV2 volume={.header={2,sizeof(volume),IFS_FS_GROUP_VOLUME,0,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET},.query=query,.label=label_path};
+static const IfsFsVolumeOpsV2 volume={.header={2,sizeof(volume),IFS_FS_GROUP_VOLUME,0,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET|IFS_FS_VOLUME_CHECK
+#ifndef IFS_BOOT_FIRMWARE
+ |IFS_FS_VOLUME_FORMAT
+#endif
+ },.query=query,.label=label_path,.check=check
+#ifndef IFS_BOOT_FIRMWARE
+ ,.format=format
+#endif
+ };
+static const IfsFsAllocationOpsV2 allocation_ops={.header={2,sizeof(allocation_ops),IFS_FS_GROUP_ALLOCATION,0,IFS_FS_ALLOCATION_MAP},.map=allocation};
+static const IfsFsDefragOpsV2 defrag_ops={.header={2,sizeof(defrag_ops),IFS_FS_GROUP_DEFRAG,0,IFS_FS_DEFRAG_MAP},.map=map};
 static const IfsFsMetadataOpsV2 meta={.header={2,sizeof(meta),IFS_FS_GROUP_METADATA,0,IFS_FS_META_GET_MODE|IFS_FS_META_READLINK},.get=metadata,.readlink=readlink_path};
 static const IfsFsGroupHeaderV2 *group(uint32_t id,uint32_t lo,uint32_t hi)
-{if(lo>2||hi<2)return NULL;if(id==IFS_FS_GROUP_CORE)return &core.header;if(id==IFS_FS_GROUP_VOLUME)return &volume.header;if(id==IFS_FS_GROUP_METADATA)return &meta.header;return NULL;}
+{if(lo>2||hi<2)return NULL;if(id==IFS_FS_GROUP_CORE)return &core.header;if(id==IFS_FS_GROUP_VOLUME)return &volume.header;if(id==IFS_FS_GROUP_METADATA)return &meta.header;if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;if(id==IFS_FS_GROUP_DEFRAG)return &defrag_ops.header;
+#ifndef IFS_BOOT_FIRMWARE
+ if(id==IFS_FS_GROUP_FORMAT_PROFILE)return &format_profile.header;
+#endif
+ return NULL;}
 static const IfsFsModuleApiV2 api={.abi_version=2,.structure_bytes=sizeof(api),.format_id="sysv",
 #ifdef IFS_BOOT_FIRMWARE
  .runtime_profiles=IFS_FS_PROFILE_FREESTANDING|IFS_FS_PROFILE_FIRMWARE,
 #else
  .runtime_profiles=IFS_FS_PROFILE_HOSTED,
 #endif
- .group_mask=IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA),.query_group=group};
+ .group_mask=IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)|IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)
+#ifndef IFS_BOOT_FIRMWARE
+ |IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)
+#endif
+ ,.query_group=group};
 __attribute__((visibility("default")))const IfsFsModuleApiV2 *infiltrator_filesystem_api_v2(void){return &api;}
