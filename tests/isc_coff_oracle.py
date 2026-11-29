@@ -101,8 +101,24 @@ def run(binary, input_bytes, argv):
             # ISC libc selects its SVR3/POSIX personality; our virtual
             # syscall interface already implements the required subset.
             result(0)
+        elif num==105:
+            # Machine-dependent optional features are absent in this
+            # isolated guest. Do not execute any host feature probes.
+            result(22,True)
         elif num in (48,54):result(0 if num==48 else 25,num==54)
         elif num in (20,24,47):result(1)
+        elif num in (18,28):
+            # Return a zeroed historical stat record for virtual streams
+            # only, identifying them as regular files of the known size.
+            if num==28 and a not in (0,1,2,3,4):result(9,True)
+            else:
+                stat=bytearray(32);struct.pack_into("<H",stat,4,0x81a4)
+                struct.pack_into("<I",stat,16,len(input_bytes) if a in (0,3) else len(state["stdout"]))
+                u.mem_write(b,bytes(stat));result(0)
+        elif num==33:result(0)
+        elif num==13:result(0)
+        elif num==43:result(0)
+        elif num==41:result(4)
         else:raise RuntimeError(f"unsupported virtual syscall {num} at {addr:x}")
     uc.hook_add(UC_HOOK_CODE,hook)
     try:uc.emu_start(entry,0,count=20000000)
