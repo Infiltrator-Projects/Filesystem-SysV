@@ -45,6 +45,9 @@ static void fixture(unsigned r4)
 }
 static int rd(void *c,uint64_t off,void *out,uint32_t n)
 {(void)c;if(fail||off>sizeof disk||n>sizeof disk-off||off%sector||n%sector)return -1;memcpy(out,disk+off,n);return 0;}
+static int wr(void *c,uint64_t off,const void *in,uint32_t n)
+{(void)c;if(fail||off>sizeof disk||n>sizeof disk-off||off%sector||n%sector)return -1;memcpy(disk+off,in,n);return 0;}
+static int flush(void *c){(void)c;return fail?-1:0;}
 static void *alloc(void *c,size_t n){(void)c;void *p=malloc(n);if(p)++allocs;return p;}
 static void drop(void *c,void *p){(void)c;if(p){assert(allocs);--allocs;free(p);}}
 int main(int argc,char **argv)
@@ -65,7 +68,12 @@ int main(int argc,char **argv)
     const IfsFsCoreOpsV2 *core=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_CORE);
     const IfsFsVolumeOpsV2 *vol=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
     const IfsFsMetadataOpsV2 *meta=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_METADATA);
-    assert(core&&vol&&meta&&!core->write);
+    assert(core&&vol&&meta);
+    int hosted=(api->runtime_profiles&IFS_FS_PROFILE_HOSTED)!=0;
+    assert(!!core->write==hosted&&!!vol->format==hosted);
+    const IfsFsAllocationOpsV2 *allocation=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_ALLOCATION);
+    const IfsFsDefragOpsV2 *defrag=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
+    assert(allocation&&allocation->map&&defrag&&defrag->map&&vol->check);
     for(big=0;big<2;++big)for(unsigned r4=0;r4<2;++r4)for(B=512;B<=2048;B*=2){
       fixture(r4);
       for(sector=512;sector<=4096;sector*=8){
@@ -105,5 +113,56 @@ int main(int argc,char **argv)
         assert(!memcmp(disk,saved,sizeof disk));
       }
     }
-    puts("SysV R2/R4, endian, geometry, free-chain, sparse and indirect reads PASS");dlclose(lib);return 0;
+    if(hosted)for(unsigned variant=1;variant<=4;variant++)for(sector=512;sector<=4096;sector*=8){
+        memset(disk,0,sizeof(disk));B=1024;
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
+          .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
+          .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
+          .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
+        assert(vol->format(&h,variant,"NATIVE",0)==0);
+        uint32_t detected=0;assert(core->probe(&h,&detected)==0&&detected==variant);
+        void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
+        assert(core->mount(&h,&v,&i)==0&&v);
+        uint64_t initial=i.free_bytes,errors=99;
+        assert(vol->check(v,0,&errors)==0&&!errors);
+        assert(core->create(v,"/dir",IFS_FS_ENTRY_DIRECTORY)==0);
+        assert(core->create(v,"/dir/file",IFS_FS_ENTRY_FILE)==0);
+        assert(core->create(v,"/dir/file",IFS_FS_ENTRY_FILE)==IFS_FS_EXISTS);
+        uint8_t data[2048],out[2048];for(unsigned j=0;j<sizeof(data);j++)data[j]=(uint8_t)(j*17u+5);
+        assert(core->write(v,"/dir/file",0,data,sizeof(data))==0);
+        assert(core->read(v,"/dir/file",0,out,sizeof(out))==0&&!memcmp(data,out,sizeof(out)));
+        uint64_t single=10u*B,double_at=(10u+B/4u)*B,triple_at=(10u+B/4u+(B/4u)*(B/4u))*B;
+        assert(core->write(v,"/dir/file",single+3,"S",1)==0);
+        assert(core->write(v,"/dir/file",double_at+5,"D",1)==0);
+        assert(core->write(v,"/dir/file",triple_at+7,"T",1)==0);
+        assert(core->read(v,"/dir/file",single,out,4)==0&&!out[0]&&!out[1]&&!out[2]&&out[3]=='S');
+        assert(core->read(v,"/dir/file",double_at+5,out,1)==0&&out[0]=='D');
+        assert(core->read(v,"/dir/file",triple_at+7,out,1)==0&&out[0]=='T');
+        assert(vol->check(v,0,&errors)==0&&!errors);
+        assert(core->truncate(v,"/dir/file",1027)==0);
+        assert(core->truncate(v,"/dir/file",4096)==0);
+        assert(core->read(v,"/dir/file",1024,out,2048)==0&&!memcmp(out,data+1024,3));
+        for(unsigned j=3;j<sizeof(out);j++)assert(!out[j]);
+        assert(core->rename(v,"/dir/file","/moved")==0);
+        assert(core->remove(v,"/dir")==0);
+        assert(core->create(v,"/a",IFS_FS_ENTRY_DIRECTORY)==0);
+        assert(core->create(v,"/a/b",IFS_FS_ENTRY_DIRECTORY)==0);
+        assert(core->rename(v,"/a","/a/b/c")==IFS_FS_INVALID);
+        assert(core->rename(v,"/a/b","/b")==0);
+        assert(core->remove(v,"/a")==0&&core->remove(v,"/b")==0);
+        assert(core->unmount(v)==0&&!allocs);
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(core->read(v,"/moved",0,out,1027)==0&&!memcmp(out,data,1027));
+        assert(core->remove(v,"/moved")==0);
+        assert(vol->check(v,0,&errors)==0&&!errors);
+        assert(vol->query(v,&i)==0&&i.free_bytes==initial);
+        uint64_t at=0,freebytes=0;uint32_t n;IfsFsAllocationRangeV2 runs[4];
+        while(at<h.volume_bytes){
+            assert(allocation->map(v,at,runs,4,&n)==0&&n);
+            for(unsigned j=0;j<n;j++){assert(runs[j].physical_offset==at&&runs[j].length&&runs[j].state!=IFS_FS_SPACE_UNKNOWN);at+=runs[j].length;if(runs[j].state==IFS_FS_SPACE_FREE)freebytes+=runs[j].length;}
+        }
+        assert(allocation->map(v,at,runs,4,&n)==IFS_FS_END&&!n&&freebytes==initial);
+        assert(core->unmount(v)==0&&!allocs);
+    }
+    puts("SysV R2/R4, endian, geometry, free-chain, sparse and indirect reads and native mutations PASS");dlclose(lib);return 0;
 }
