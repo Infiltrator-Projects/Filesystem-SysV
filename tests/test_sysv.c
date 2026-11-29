@@ -6,7 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 enum {N=256,MAX=N*2048};
-static uint8_t disk[MAX],saved[MAX];static unsigned big,B,sector,allocs,fail;
+static uint8_t disk[MAX],saved[MAX];
+static uint8_t large[8300u*1024u];static unsigned big,B,sector,allocs,fail;
 static int fail_write_after=-1;
 static void p16(uint8_t *p,uint32_t n){p[big?0:1]=n>>8;p[big?1:0]=n;}
 static void p32(uint8_t *p,uint32_t n){p16(p+(big?0:2),n>>16);p16(p+(big?2:0),n);}
@@ -51,6 +52,10 @@ static int wr(void *c,uint64_t off,const void *in,uint32_t n)
  if(fail_write_after==0)return -1;
  if(fail_write_after>0)fail_write_after--;
  memcpy(disk+off,in,n);return 0;}
+static int large_rd(void *c,uint64_t off,void *out,uint32_t n)
+{(void)c;if(off>sizeof large||n>sizeof large-off||off%512||n%512)return -1;memcpy(out,large+off,n);return 0;}
+static int large_wr(void *c,uint64_t off,const void *in,uint32_t n)
+{(void)c;(void)off;(void)in;(void)n;assert(!"multi-map write must never reach host");return -1;}
 static int flush(void *c){(void)c;return fail?-1:0;}
 static uint64_t clock_now(void *c){(void)c;return UINT64_C(1795910400000000000);}
 static void *alloc(void *c,size_t n){(void)c;void *p=malloc(n);if(p)++allocs;return p;}
@@ -591,6 +596,58 @@ int main(int argc,char **argv)
             }
         }
         assert(unknown&&core->unmount(v)==0&&!allocs&&!memcmp(saved,disk,sizeof disk));
+    }
+    /* Independently byte-authored two-map extension of the verified
+     * list encoding. This is a structural fixture, not an original SCO
+     * interoperability claim. Test page-boundary mapping, reserved
+     * blocks, tail bits, duplicate pointers and conservative write refusal. */
+    {
+        memset(large,0,sizeof large);big=0;
+        const unsigned first=10,blocks=8300,root=13;
+        uint8_t *sb=large+512;
+        p16(sb,first);p32(sb+4,blocks);p16(sb+8,65535);p32(sb+12,11);
+        p32(sb+420,1000000000u);p32(sb+432,blocks-root-1);
+        p16(sb+436,126);p32(sb+452,16);p32(sb+456,1);p32(sb+460,first);
+        p32(sb+464,10);p32(sb+468,1);p32(sb+500,0x7c269d38u-1000000000u);
+        p32(sb+504,0xfd187e21u);p32(sb+508,2);
+        uint8_t *ino=large+2048;p16(ino,0100000u);
+        ino+=64;p16(ino,0040755u);p16(ino+2,2);p32(ino+8,32);p24(ino+12,root);
+        dent(large+root*1024,2,".");dent(large+root*1024+16,2,"..");
+        p32(large+11*1024,10);p32(large+11*1024+4,12);
+        for(unsigned z=root+1;z<blocks;z++){
+            unsigned bit=z-first,page=bit/8192;
+            bit%=8192;large[(page?12:10)*1024+bit/8]|=(uint8_t)(1u<<(bit%8));
+        }
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof h,
+          .capabilities=IFS_FS_HOST_READ_ONLY,.volume_bytes=sizeof large,
+          .logical_sector_bytes=512,.physical_sector_bytes=512,.maximum_transfer_bytes=4096,
+          .read_at=large_rd,.allocate=alloc,.release=drop};
+        uint32_t detected=0;assert(!core->probe(&h,&detected)&&detected==14);
+        void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
+        assert(!core->mount(&h,&v,&i)&&i.free_bytes==(uint64_t)(blocks-root-1)*1024);
+        uint64_t errors=99;assert(!vol->check(v,0,&errors)&&!errors);
+        uint64_t at=0,freebytes=0;IfsFsAllocationRangeV2 ranges[8];uint32_t n;
+        while(at<h.volume_bytes){
+            assert(!allocation->map(v,at,ranges,8,&n)&&n);
+            for(unsigned j=0;j<n;j++){
+                assert(ranges[j].state!=IFS_FS_SPACE_UNKNOWN&&ranges[j].physical_offset==at);
+                at+=ranges[j].length;
+                if(ranges[j].state==IFS_FS_SPACE_FREE)freebytes+=ranges[j].length;
+            }
+        }
+        assert(freebytes==i.free_bytes&&!core->unmount(v)&&!allocs);
+        if(hosted){
+            h.capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE;h.write_at=large_wr;h.flush=flush;
+            assert(core->mount(&h,&v,&i)==IFS_FS_UNSUPPORTED&&!v&&!allocs);
+            h.capabilities=IFS_FS_HOST_READ_ONLY;h.write_at=NULL;h.flush=NULL;
+        }
+        p32(large+11*1024+4,10);
+        assert(core->probe(&h,&detected)==IFS_FS_CORRUPT&&!detected&&!allocs);
+        p32(large+11*1024+4,12);
+        large[12*1024+1023]=128;
+        assert(core->probe(&h,&detected)==IFS_FS_CORRUPT&&!detected&&!allocs);
+        large[12*1024+1023]=0;
+        assert(!core->probe(&h,&detected)&&detected==14&&!allocs);
     }
     puts("SysV R2/R4, endian, geometry, free-chain, sparse and indirect reads and native mutations PASS");dlclose(lib);return 0;
 }

@@ -13,3 +13,5 @@ Development selectors 21/22 add explicitly selected early Altos/TRS-Xenix V7-der
 ES51K development formatting supports six block-size/endian combinations (18, 23–27), with long-name mutation fixtures covering both host sector sizes. Bitmap allocation remains distinct.
 
 Native single-map unlogged AFS/EAFS 1KiB LE allocation, formatting, mutation and repair are implemented in development source (selectors 28/29). Pinned independently produced SCO media verifies the bitmap coordinate interpretation. Original logged volumes remain read-only, and multi-map geometry/log replay remain outstanding; Native tests and original-media allocation/namespace checks passed at 3ae3dcf.
+
+Single-list multi-map bitmap reading implemented with strict independent ownership validation and structural corruption fixtures. Original multi-map media and mutation remain unqualified; no format selector for speculative geometry has been introduced.
