@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Test-only bounded i386 COFF oracle. The original code is data in
+Unicorn, never executed natively. System calls are virtualized to
+in-memory stdin/stdout and a fixed heap; no host file access is exposed.
+"""
+import pathlib
+import struct
+import sys
+from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_HOOK_CODE
+from unicorn.x86_const import UC_X86_REG_ESP, UC_X86_REG_EAX, UC_X86_REG_EIP, UC_X86_REG_EFLAGS
+
+def u16(b, p):
+    return struct.unpack_from("<H", b, p)[0]
+
+def u32(b, p):
+    return struct.unpack_from("<I", b, p)[0]
+
+def p32(v):
+    return struct.pack("<I", v & 0xffffffff)
+
+def run(binary, input_bytes, argv):
+    assert u16(binary, 0) == 0x14c
+    uc = Uc(UC_ARCH_X86, UC_MODE_32)
+    uc.mem_map(0, 0x04000000)
+    n, opt = u16(binary, 2), u16(binary, 16)
+    entry = u32(binary, 36)
+    assert 0 < entry < 0x04000000 and n <= 16 and opt >= 28
+    end = 0
+    for j in range(n):
+        off = 20 + opt + 40*j
+        name = binary[off:off+8].split(b"\0")[0]
+        addr, size, src = (u32(binary, off+k) for k in (12,16,20))
+        if name not in (b".text", b".data", b".bss"):
+            continue
+        assert addr + size < 0x03000000
+        end = max(end, addr+size)
+        if src and name != b".bss":
+            assert src+size <= len(binary)
+            uc.mem_write(addr, binary[src:src+size])
+    sp = 0x03f00000
+    pointers = []
+    for a in reversed(argv):
+        raw = a.encode()+b"\0"
+        sp -= len(raw)
+        uc.mem_write(sp,raw)
+        pointers.insert(0,sp)
+    sp &= ~15
+    words = [len(argv)] + pointers + [0,0]
+    sp -= 4*len(words)
+    uc.mem_write(sp,b"".join(map(p32,words)))
+    uc.reg_write(UC_X86_REG_ESP,sp)
+    uc.reg_write(UC_X86_REG_EFLAGS,0x202)
+    state = {"offset":0,"stdout":bytearray(),"stderr":bytearray(),"done":False,"exit":None,
+             "brk":(end+4095)&~4095,"calls":[]}
+    def result(v,err=False):
+        uc.reg_write(UC_X86_REG_EAX,v&0xffffffff)
+        flags = uc.reg_read(UC_X86_REG_EFLAGS)
+        uc.reg_write(UC_X86_REG_EFLAGS,(flags|1) if err else (flags&~1))
+    def hook(u,addr,size,_):
+        # SVR3 user-mode calls enter through call gate 7. The caller's
+        # return address precedes the arguments on the user stack.
+        code=bytes(u.mem_read(addr,min(size,7)))
+        if not (len(code)==7 and code[0]==0x9a and code[5:]==b"\x07\x00"):
+            return
+        num=u.reg_read(UC_X86_REG_EAX)&0xff
+        esp=u.reg_read(UC_X86_REG_ESP)
+        args=struct.unpack("<IIII",u.mem_read(esp+4,16))
+        if len(state["calls"])<30:state["calls"].append((num,args[:3]))
+        u.reg_write(UC_X86_REG_EIP,addr+7)
+        a,b,c=args[:3]
+        if num==1:
+            state["done"]=True;state["exit"]=a;u.emu_stop()
+        elif num==3 and a in (0,3):
+            data=input_bytes[state["offset"]:state["offset"]+min(c,1<<20)]
+            if data:u.mem_write(b,data)
+            state["offset"]+=len(data);result(len(data))
+        elif num==4 and a in (1,2,4):
+            if c>1<<20:raise RuntimeError("oversized virtual write")
+            out=state["stderr"] if a==2 else state["stdout"]
+            if len(out)+c>8<<20:raise RuntimeError("oversized output")
+            out.extend(u.mem_read(b,c));result(c)
+        elif num==5:
+            # Map only explicitly supplied virtual input and output
+            # names. The host filesystem is never accessed.
+            name=bytes(u.mem_read(a,256)).split(b"\0")[0]
+            if name in (b"input",b"input.lzw"):state["offset"]=0;result(3)
+            elif name in (b"output",b"input") and b&3:result(4)
+            else:result(2,True)
+        elif num==6:result(0)
+        elif num==8:result(4)
+        elif num==17:
+            if a>=state["brk"] and a<0x03000000:state["brk"]=a;result(0)
+            elif a==0:result(state["brk"])
+            else:result(12,True)
+        elif num==19 and a in (0,3):
+            offset=b if b<2**31 else b-2**32
+            pos=offset+(0 if c==0 else state["offset"] if c==1 else len(input_bytes))
+            if 0<=pos<=len(input_bytes):state["offset"]=pos;result(pos)
+            else:result(22,True)
+        elif num in (48,54):result(0 if num==48 else 25,num==54)
+        elif num in (20,24,47):result(1)
+        else:raise RuntimeError(f"unsupported virtual syscall {num} at {addr:x}")
+    uc.hook_add(UC_HOOK_CODE,hook)
+    try:uc.emu_start(entry,0,count=20000000)
+    except Exception as e:print("ISC emulator:",str(e),"EIP",hex(uc.reg_read(UC_X86_REG_EIP)))
+    print("ISC oracle args",argv,"exit",state["exit"],"consumed",state["offset"],"out",len(state["stdout"]),"calls",state["calls"],"stderr",bytes(state["stderr"][:300]))
+    return bytes(state["stdout"]) if state["done"] and state["exit"]==0 else b""
+
+def main():
+    root=pathlib.Path(sys.argv[1])
+    objects=list(root.glob("*.bin"))
+    dec=next((p for p in objects if p.stat().st_size==6464 and p.read_bytes()[:4]==b"\x4c\x01\x04\x00"),None)
+    if not dec:raise RuntimeError("original decompressor not recovered")
+    # Source media inode numbers fixed by the pinned original image.
+    for suffix in ("-358.bin","-354.bin","-360.bin","-357.bin"):
+        for p in objects:
+            if not p.name.endswith(suffix):continue
+            data=p.read_bytes()
+            if len(data)<16 or u32(data,0)>8<<20 or u32(data,0)<len(data):continue
+            if suffix=="-358.bin" and u32(data,0)!=1202:continue
+            if suffix=="-354.bin" and u32(data,0)!=3203:continue
+            print("ISC decode candidate",p.name,len(data),"expected",u32(data,0))
+            for argv in (["fromlzwin"],["fromlzwin","input"],["fromlzwin","input","output"]):
+                out=run(dec.read_bytes(),data,argv)
+                if len(out)==u32(data,0):
+                    target=p.with_suffix(".decoded")
+                    target.write_bytes(out)
+                    print("ISC verified decoded size",p.name,len(out),"prefix",out[:24].hex())
+                    if suffix in ("-358.bin","-354.bin"):
+                        # Header structure facts only; do not import
+                        # proprietary source text into the provider.
+                        for line in out.decode("ascii","replace").splitlines():
+                            if any(x in line.lower() for x in ("struct","define","d_","s_type","s_magic","short","char","long","ino_t","ushort","direct")):
+                                print("ISC HEADER FACT",line)
+                    break
+    for p in objects:
+        if p.name.endswith(("-324.bin","-352.bin")) and p.read_bytes().startswith(b"/*"):
+            print("ISC plain header",p.name)
+            for line in p.read_text(errors="replace").splitlines():
+                if any(x in line.lower() for x in ("struct","define","d_","short","char","long","ino_t","ushort","direct")):print("ISC HEADER FACT",line)
+if __name__=="__main__":main()

@@ -176,6 +176,11 @@ jobs:
           # The original boot-disk decompressor and sample .lzw files
           # are retained only in this disposable evidence directory.
           find build/isc-headers/objects -type f -name '*.bin' -print0 | xargs -0 file | grep -E 'COFF|compress' | head -n 80 || :
+          # Run original statically linked COFF decompressor only inside
+          # an isolated memory emulator with no host file/system calls.
+          python3 -m venv build/isc-headers/venv
+          build/isc-headers/venv/bin/pip -q install 'unicorn==2.1.4'
+          build/isc-headers/venv/bin/python tests/isc_coff_oracle.py build/isc-headers/objects
           for f in build/isc-headers/objects/*.bin; do
             test -f "$f" || continue
             if gzip -dc "$f" > "$f.unpacked" 2>/dev/null; then
