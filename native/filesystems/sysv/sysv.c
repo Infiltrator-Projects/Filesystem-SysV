@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdatomic.h>
-enum { MAX_BLOCK=2048,INODE=64,DIRENT=16,SHORT_NAME=14,MAX_NAME=255,SLOTS=8,
+enum { MAX_BLOCK=2048,INODE=64,DIRENT=16,SHORT_NAME=14,SCO_NAME=255,MAX_NAME=512,SLOTS=8,
        MAX_DIR_ENTRIES=262144,MAX_ZONES=0xffffff,FREE_CACHE=100 };
 #define MAGIC UINT32_C(0xfd187e20)
 #define SCO_EXT_MAGIC UINT32_C(0xfd187e21)
@@ -45,7 +45,7 @@ typedef struct {Tree tree;uint32_t id,mode,uid,gid,type;} Node;
 typedef struct {
     IfsFsHostRuntimeV2 host;
     uint32_t block,blocks,inodes,first,free_blocks,variant;
-    unsigned be,r4,flavor,extended,bitmap_unknown,bitmap_readonly;
+    unsigned be,r4,flavor,extended,isc_long,bitmap_unknown,bitmap_readonly;
     uint32_t bitmap_block,bitmap_count,bitmap_list_count,bitmap_cluster;
     uint32_t bitmap_lists[50],*bitmap_zones;
     uint8_t *bitmap_reserved_map;
@@ -93,7 +93,12 @@ static void bitmap_dispose(Volume *v)
 }
 static void dispose(Volume *v)
 {if(v->free_map)v->host.release(v->host.context,v->free_map);if(v->owned)v->host.release(v->host.context,v->owned);bitmap_dispose(v);zero(v,sizeof(*v));}
-static unsigned name_limit(const Volume *v){return v->extended?MAX_NAME:SHORT_NAME;}
+static unsigned name_limit(const Volume *v){return v->isc_long?MAX_NAME:v->extended?SCO_NAME:SHORT_NAME;}
+/* ISC S5L driver s5l_direnter and s5l_lookup use the same 16-byte
+ * record geometry as classic S5, with 0xfffe on each nonterminal
+ * 14-byte fragment. SCO uses the distinct 0xffff continuation. */
+static unsigned continuation(const Volume *v){return v->isc_long?65534u:v->extended?65535u:0u;}
+static unsigned inode_limit(const Volume *v){return v->isc_long?65533u:v->extended?65534u:65535u;}
 static int signed_super(const uint8_t *sb,unsigned be)
 {uint32_t m=u32(sb+504,be);return m==MAGIC||m==SCO_EXT_MAGIC;}
 static int tandy_super(const uint8_t *sb)
@@ -190,11 +195,11 @@ static int dir_record(const Volume *v,const Tree *tree,ReadCursor *cursor,uint64
         if(!n||n>name_limit(v)-*len)return IFS_FS_CORRUPT;
         for(unsigned j=0;j<n;j++)if(raw[2+j]=='/')return IFS_FS_CORRUPT;
         copy(name+*len,raw+2,n);*len+=n;
-        if(v->extended&&child==65535u){
-            if(n!=SHORT_NAME||*len==MAX_NAME)return IFS_FS_CORRUPT;
+        if(child==continuation(v)){
+            if(n!=SHORT_NAME||*len==name_limit(v))return IFS_FS_CORRUPT;
             continue;
         }
-        if(child<2||child>v->inodes)return IFS_FS_CORRUPT;
+        if(child<2||child>v->inodes||child>inode_limit(v))return IFS_FS_CORRUPT;
         name[*len]=0;*id=child;return IFS_FS_OK;
     }
     return *len?IFS_FS_CORRUPT:IFS_FS_END;
@@ -559,7 +564,7 @@ static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocato
        v->prefix>v->host.volume_bytes||v->blocks>(v->host.volume_bytes-v->prefix)/v->block)
         return IFS_FS_CORRUPT;
     uint64_t inodes=(uint64_t)(v->first-2)*v->block/INODE;
-    if(inodes>(v->extended?65534u:65535u)||inodes<2)return IFS_FS_CORRUPT;
+    if(inodes>inode_limit(v)||inodes<2)return IFS_FS_CORRUPT;
     v->inodes=(uint32_t)inodes;copy(v->label,sb+l->label,6);
     int rc=sco_classic_log_guard(v,sb);if(rc)return rc;
     if(v->bitmap_readonly&&v->recovery)return IFS_FS_UNSUPPORTED;
@@ -679,6 +684,10 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out,int allow_allocator_
         v.extended=u32(sb+504,v.be)==SCO_EXT_MAGIC;
         v.bitmap_unknown=u16(sb+8,v.be)==65535u;
         uint32_t type=u32(sb+508,v.be),state=u32(sb+500,v.be);
+        if(type==0x10u||type==0x20u||type==0x30u){
+            if(v.be||v.extended||v.bitmap_unknown)return IFS_FS_UNSUPPORTED;
+            v.isc_long=1;type>>=4;
+        }
         if(type<1||type>3)return IFS_FS_UNSUPPORTED;
         v.block=256u<<type;
         uint32_t stamp=u32(sb+420,v.be);
@@ -691,14 +700,14 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out,int allow_allocator_
         if(r2==r4){
             if(r2)return IFS_FS_UNSUPPORTED;
             if(state==SYSV_ACTIVE||state+stamp==SYSV_ACTIVE){v.recovery=1;r4=1;}
-            else if(state==0){v.recovery=1;r4=v.extended||stamp>=315532800u;}
+            else if(state==0){v.recovery=1;r4=v.extended||v.isc_long||stamp>=315532800u;}
             else if(state+stamp==SYSV_BAD){v.recovery=1;r4=1;}
             else return IFS_FS_UNSUPPORTED;
         }
         if(v.bitmap_unknown&&!r4)return IFS_FS_UNSUPPORTED;
-        if(v.extended&&!r4)return IFS_FS_UNSUPPORTED;
+        if((v.extended||v.isc_long)&&!r4)return IFS_FS_UNSUPPORTED;
         v.r4=(unsigned)r4;v.flavor=r4?SYSV_R4:SYSV_R2;
-        v.variant=v.bitmap_unknown?(v.extended?14u:12u)+v.be:v.extended?10u+v.be:(r4?3u:1u)+v.be;
+        v.variant=v.isc_long?20u:v.bitmap_unknown?(v.extended?14u:12u)+v.be:v.extended?10u+v.be:(r4?3u:1u)+v.be;
         rc=load_layout(&v,sb,v.prefix!=0,allow_allocator_repair);
     }else if(tandy_super(sb)){
         v.be=1;v.block=512;v.flavor=SYSV_XENIX_TANDY;v.variant=17;
@@ -1279,7 +1288,7 @@ static int dir_slot(Volume *v,Node *dir,const char *name,uint32_t len,uint64_t *
 static int tx_dent(Tx *t,uint8_t *dir,uint64_t at,uint32_t id,const char *name,uint32_t n)
 {
     Volume *v=t->v;
-    if(n>name_limit(v)||(id&&!name)||(v->extended&&id==65535u))return IFS_FS_INVALID;
+    if(n>name_limit(v)||(id&&!name)||(id>inode_limit(v)))return IFS_FS_INVALID;
     unsigned slots=name_slots(n);
     uint64_t end=at+(uint64_t)slots*DIRENT,size=u32(dir+8,v->be);
     int rc=IFS_FS_OK;if(end>size)rc=tx_resize(t,dir,end);
@@ -1287,7 +1296,7 @@ static int tx_dent(Tx *t,uint8_t *dir,uint64_t at,uint32_t id,const char *name,u
         uint8_t raw[DIRENT];zero(raw,sizeof(raw));
         if(id){
             unsigned chunk=n-i*SHORT_NAME;if(chunk>SHORT_NAME)chunk=SHORT_NAME;
-            p16(raw,i+1u<slots?65535u:id,v->be);
+            p16(raw,i+1u<slots?continuation(v):id,v->be);
             copy(raw+2,name+i*SHORT_NAME,chunk);
         }
         rc=tx_put(t,dir,at+(uint64_t)i*DIRENT,raw,DIRENT);
@@ -1865,13 +1874,13 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
 {
     if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
     if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
-    if(variant<1||variant>29)return IFS_FS_UNSUPPORTED;
+    if(variant<1||variant>32)return IFS_FS_UNSUPPORTED;
     if(variant==19&&!pdp_s5_option(h))return IFS_FS_UNSUPPORTED;
     if(variant>=21&&variant<=22&&early_xenix_option(h)!=(int)(variant-21))return IFS_FS_UNSUPPORTED;
     /* Preserve existing 1..4 formatting selectors; 5..8 select 512-byte
      * blocks and 9..12 select 2048-byte blocks. Probe identity remains
      * the release/byte-order variant, with block size in volume info. */
-    unsigned bitmap=variant>=28;uint32_t cluster=16;
+    unsigned bitmap=variant==28||variant==29,isc_long=variant>=30;uint32_t cluster=16;
     if(bitmap){int rc=sco_cluster_option(h,&cluster);if(rc)return rc;}
     unsigned flavor,order,extended=variant==18||(variant>=23&&variant<=27)||variant==29;
     uint32_t block;
@@ -1881,6 +1890,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     else if(variant==19){block=512;flavor=SYSV_PDP_S5;order=2;}
     else if(variant==20){block=512;flavor=SYSV_XENIX_TANDY;order=1;}
     else if(variant>=21&&variant<=22){block=512;flavor=SYSV_XENIX_V7;order=variant-21;}
+    else if(isc_long){block=256u<<(variant-29u);flavor=SYSV_R4;order=0;}
     else if(bitmap){block=1024;flavor=SYSV_R4;order=0;}
     else if(extended){
         /* 18 preserves the released 1KiB little-endian selector. The
@@ -1897,11 +1907,11 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     if(flavor==SYSV_COHERENT&&len&&!(len==6&&(same(label,"noname",6)||same(label,"xxxxx ",6))))return IFS_FS_UNSUPPORTED;
     for(unsigned i=0;i<SLOTS;i++)if(slots[i].token)return IFS_FS_BUSY;
     Volume v={.host=*h,.block=block,.blocks=(uint32_t)(h->volume_bytes/block),
-        .be=order,.r4=flavor==SYSV_R4,.flavor=flavor,.extended=extended,.super_at=flavor==SYSV_XENIX?1024:512};
+        .be=order,.r4=flavor==SYSV_R4,.flavor=flavor,.extended=extended,.isc_long=isc_long,.super_at=flavor==SYSV_XENIX?1024:512};
     const Layout *l=&layouts[flavor];
     uint32_t inode_blocks=v.blocks/32;
     if(!inode_blocks)inode_blocks=1;
-    uint32_t max_inode_blocks=(extended?65534u:65535u)/(block/INODE);
+    uint32_t max_inode_blocks=inode_limit(&v)/(block/INODE);
     if(inode_blocks>max_inode_blocks)inode_blocks=max_inode_blocks;
     v.first=2+inode_blocks;v.inodes=inode_blocks*(block/INODE);
     uint32_t root_block=v.first;
@@ -1978,7 +1988,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
         p32(sb+l->time,now,v.be);
         if(flavor<=SYSV_R4){
             p32(sb+l->dirty,v.r4?UINT32_C(0x7c269d38)-now:UINT32_C(0xcb096f43),v.be);
-            p32(sb+504,extended?SCO_EXT_MAGIC:MAGIC,v.be);p32(sb+508,block==512?1:block==1024?2:3,v.be);
+            p32(sb+504,extended?SCO_EXT_MAGIC:MAGIC,v.be);p32(sb+508,(block==512?1u:block==1024?2u:3u)<<(isc_long?4:0),v.be);
         }else if(flavor==SYSV_XENIX){sb[l->dirty]=0x46;p32(sb+1016,XENIX_MAGIC,v.be);p32(sb+1020,2,v.be);}
         else if(flavor==SYSV_XENIX_TANDY){sb[l->dirty]=0x46;p32(sb+496,XENIX_MAGIC,v.be);p32(sb+500,1,v.be);}
         else if(flavor==SYSV_XENIX_V7)sb[l->dirty]=0x46;

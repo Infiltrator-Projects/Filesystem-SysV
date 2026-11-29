@@ -55,7 +55,7 @@ static void *mount(IfsFsHostRuntimeV2 *h){
 static void finish(Media *m,void *v){OK(core->unmount(v));assert(!m->live);free(m->image);}
 static uint32_t random32(uint32_t *seed){*seed=*seed*1664525u+1013904223u;return *seed^(*seed>>16);}
 static void fill(uint8_t *d,unsigned n,uint32_t seed){for(unsigned i=0;i<n;i++)d[i]=(uint8_t)(random32(&seed)>>15);}
-static uint64_t length(void *v,const char *p){char name[256];IfsFsEntryV2 e={.structure_bytes=sizeof e,.name=name,.name_capacity=sizeof name};OK(core->stat(v,p,&e));return e.size_bytes;}
+static uint64_t length(void *v,const char *p){char name[513];IfsFsEntryV2 e={.structure_bytes=sizeof e,.name=name,.name_capacity=sizeof name};OK(core->stat(v,p,&e));return e.size_bytes;}
 static void payload(void *v,const char *p,const uint8_t *data,unsigned n){
     uint8_t *got=malloc(n?n:1);assert(got&&length(v,p)==n);OK(core->read(v,p,0,got,n));assert(!memcmp(got,data,n));free(got);
 }
@@ -123,7 +123,7 @@ static void model(Media *m,unsigned operations,uint32_t seed){
 }
 static void variants(void){
     uint8_t data[713],expected[4096]={0};fill(data,sizeof data,5);memcpy(expected+3383,data,sizeof data);
-    for(unsigned variant=1;variant<=29;variant++){
+    for(unsigned variant=1;variant<=32;variant++){
         Media m=medium(variant%2?512:4096,variant);IfsFsHostRuntimeV2 h=host(&m,0);OK(vol->format(&h,variant,NULL,0));
         void *v=mount(&h);OK(core->create(v,"/a",IFS_FS_ENTRY_DIRECTORY));OK(core->create(v,"/a/f",IFS_FS_ENTRY_FILE));
         OK(core->write(v,"/a/f",3383,data,sizeof data));payload(v,"/a/f",expected,sizeof expected);
@@ -132,13 +132,13 @@ static void variants(void){
         payload(v,"/a/g",expected,sizeof expected);OK(core->truncate(v,"/a/g",18));payload(v,"/a/g",expected,18);
         OK(core->remove(v,"/a/g"));OK(core->remove(v,"/a"));check(v);finish(&m,v);
     }
-    puts("PASS: all 29 native selectors, sparse contents, directories, hardlinks and remount");
+    puts("PASS: all 32 native selectors, sparse contents, directories, hardlinks and remount");
 }
 static void rename_replacement(void){
     /* Exercise the shared staged namespace path across every selector.
      * Destination hardlinks survive, last links release blocks, empty
      * directories can be replaced, cycles and nonempty targets cannot. */
-    for(unsigned variant=1;variant<=29;variant++){
+    for(unsigned variant=1;variant<=32;variant++){
         Media m=medium(variant%2?512:4096,variant);
         IfsFsHostRuntimeV2 h=host(&m,0);OK(vol->format(&h,variant,NULL,0));
         void *v=mount(&h);
@@ -152,7 +152,7 @@ static void rename_replacement(void){
         OK(core->rename(v,"/src/a","/dst/b"));
         payload(v,"/dst/b",(const uint8_t*)"SOURCE",6);
         payload(v,"/keep",(const uint8_t*)"VICTIM",6);
-        char name[256];IfsFsEntryV2 e={.structure_bytes=sizeof e,.name=name,.name_capacity=sizeof name};
+        char name[513];IfsFsEntryV2 e={.structure_bytes=sizeof e,.name=name,.name_capacity=sizeof name};
         assert(core->stat(v,"/src/a",&e)==IFS_FS_NOT_FOUND);
         OK(meta->hardlink(v,"/dst/b","/same"));
         OK(core->rename(v,"/same","/dst/b"));
@@ -176,7 +176,7 @@ static void rename_replacement(void){
         OK(core->create(v,"/empty2",IFS_FS_ENTRY_DIRECTORY));
         OK(core->rename(v,"/other","/empty2"));
         assert(core->stat(v,"/other",&e)==IFS_FS_NOT_FOUND);
-        if(variant==18||(variant>=23&&variant<=27)||variant==29){
+        if(variant==18||(variant>=23&&variant<=27)||variant>=29){
             const char *a="/a-very-long-source-name",*b="/a-distinct-long-destination-name";
             OK(core->create(v,a,IFS_FS_ENTRY_FILE));OK(core->write(v,a,0,"L",1));
             OK(core->create(v,b,IFS_FS_ENTRY_FILE));OK(core->rename(v,a,b));
@@ -189,7 +189,46 @@ static void rename_replacement(void){
         OK(core->stat(v,"/dst/empty/f",&e));
         finish(&m,v);
     }
-    puts("PASS: native POSIX rename replacement across all 29 selectors");
+    puts("PASS: native POSIX rename replacement across all 32 selectors");
+}
+/* Independent byte-level S5L directory oracle: original 4.1.1
+ * s5l_direnter writes 0xfffe for each complete prefix fragment,
+ * and the real inode in the final record. The original superblock
+ * header defines the three long-name block-type encodings. */
+static void isc_long_names(void){
+    for(unsigned variant=30;variant<=32;variant++){
+        unsigned block=256u<<(variant-29);
+        Media m=medium(512,variant);IfsFsHostRuntimeV2 h=host(&m,0);
+        OK(vol->format(&h,variant,NULL,0));assert(le32(m.image+1016)==0xfd187e20u);
+        assert(le32(m.image+1020)==(variant-29)*16u);
+        void *v=mount(&h);
+        char path[515],name[513];
+        path[0]='/';for(unsigned i=0;i<512;i++)path[i+1]=(char)('a'+i%26);path[513]=0;
+        OK(core->create(v,path,IFS_FS_ENTRY_FILE));OK(core->write(v,path,0,"S5L",3));
+        payload(v,path,(const uint8_t*)"S5L",3);
+        IfsFsEntryV2 e={.structure_bytes=sizeof e,.name=name,.name_capacity=sizeof name};
+        OK(core->stat(v,path,&e));assert(!strcmp(name,path+1));
+        /* Root inode 2 occupies the second record of the inode table.
+         * Walk direct blocks independently across the name boundary. */
+        uint8_t *root=m.image+2*block+64;
+        assert(le32(root+8)==(2u+37u)*16u);
+        for(unsigned i=0;i<37;i++){
+            unsigned off=(2+i)*16u,z=le24(root+12+3*(off/block));
+            assert(z&&z<SIZE/block);
+            uint8_t *d=m.image+z*block+off%block;
+            assert(le16(d)==(i<36?65534u:3u));
+            unsigned n=i<36?14u:8u;
+            assert(!memcmp(d+2,path+1+14*i,n));
+            for(unsigned k=n;k<14;k++)assert(!d[2+k]);
+        }
+        OK(core->unmount(v));v=mount(&h);payload(v,path,(const uint8_t*)"S5L",3);
+        OK(meta->hardlink(v,path,"/alias"));OK(core->rename(v,path,"/replacement"));
+        payload(v,"/alias",(const uint8_t*)"S5L",3);payload(v,"/replacement",(const uint8_t*)"S5L",3);
+        OK(core->remove(v,"/replacement"));OK(core->remove(v,"/alias"));
+        path[513]='x';path[514]=0;assert(core->create(v,path,IFS_FS_ENTRY_FILE)!=IFS_FS_OK);
+        check(v);finish(&m,v);
+    }
+    puts("PASS: ISC S5L 512-byte names, independent continuation bytes and block boundaries");
 }
 static void sparse_tree(void){
     Media m=medium(512,3);IfsFsHostRuntimeV2 h=host(&m,0);OK(vol->format(&h,3,NULL,0));void *v=mount(&h);
@@ -285,7 +324,7 @@ int main(int argc,char **argv){
     meta=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_METADATA);alloc=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_ALLOCATION);
     defrag=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_DEFRAG);assert(core&&vol&&meta&&alloc&&defrag);
     if(!strcmp(argv[2],"--firmware"))firmware_reader();
-    else if(!strcmp(argv[2],"--check")){assert(core->write);variants();rename_replacement();sparse_tree();metrics(1);maintenance();}
+    else if(!strcmp(argv[2],"--check")){assert(core->write);variants();rename_replacement();isc_long_names();sparse_tree();metrics(1);maintenance();}
     else if(!strcmp(argv[2],"--metrics"))metrics(0);
     else if(!strcmp(argv[2],"--stress")){
         for(unsigned i=0;i<4;i++){Media m=medium(i%2?4096:512,3);IfsFsHostRuntimeV2 h=host(&m,0);OK(vol->format(&h,3,NULL,0));model(&m,50000,0xa921f35u+17*i);}
