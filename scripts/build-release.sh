@@ -7,7 +7,7 @@ case "$1" in
     aggressive) flags='-O3 -march=native -flto';;
     *) exit 2;;
 esac
-test "$(git hash-object Libraries/include/infiltratr/filesystem_module_v2.h)" = 8e2560de76903a5b568fb88151054fa44c892f8e
+test "$(git hash-object Libraries/include/infiltratr/filesystem_module_v2.h)" = 2ef886bebb4e4e62290b1285fab630d4ec695f99
 make clean
 make CFLAGS="$flags" check
 # QNX4's check target builds the hosted module, while the other providers

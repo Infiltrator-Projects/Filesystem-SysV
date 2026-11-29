@@ -50,6 +50,7 @@ static void copy(void *d,const void *s,size_t n){uint8_t *o=d;const uint8_t *p=s
 static void zero(void *d,size_t n){uint8_t *p=d;while(n--)*p++=0;}
 static int same(const void *a,const void *b,size_t n)
 {const uint8_t *p=a,*q=b;while(n--)if(*p++!=*q++)return 0;return 1;}
+static int same_string(const char *a,const char *b){while(*a&&*a==*b){a++;b++;}return *a==*b;}
 static uint32_t u16(const uint8_t *p,unsigned be){return be==1?((uint32_t)p[0]<<8|p[1]):((uint32_t)p[1]<<8|p[0]);}
 static uint32_t u32(const uint8_t *p,unsigned be){return be?u16(p,be)<<16|u16(p+2,be):u16(p+2,be)<<16|u16(p,be);}
 static uint32_t u24(const uint8_t *p,unsigned be)
@@ -130,9 +131,14 @@ static int inode(const Volume *v,uint32_t id,Node *out)
     case 0040000u:n.type=IFS_FS_ENTRY_DIRECTORY;break;
     case 0100000u:n.type=IFS_FS_ENTRY_FILE;break;
     case 0120000u:n.type=IFS_FS_ENTRY_LINK;break;
+    case 0020000u:n.type=IFS_FS_ENTRY_CHAR_DEVICE;break;
+    case 0060000u:n.type=IFS_FS_ENTRY_BLOCK_DEVICE;break;
+    case 0010000u:n.type=IFS_FS_ENTRY_FIFO;break;
+    case 0140000u:n.type=IFS_FS_ENTRY_SOCKET;break;
     default:return IFS_FS_UNSUPPORTED;
     }
     n.tree.type=n.type;
+    if(n.type>=IFS_FS_ENTRY_CHAR_DEVICE){n.tree.bytes=0;zero(n.tree.ptr,sizeof(n.tree.ptr));}
     if(!tree_valid(v,&n.tree)||(n.type==IFS_FS_ENTRY_DIRECTORY&&n.tree.bytes%DIRENT))return IFS_FS_CORRUPT;
     *out=n;return IFS_FS_OK;
 }
@@ -576,6 +582,30 @@ static int map_impl(void *p,const char *path,uint64_t first,IfsFsExtentV2 *out,u
     }
     return *written?IFS_FS_OK:IFS_FS_END;
 }
+static int device_get_impl(void *handle,const char *path,const char *key,
+                           void *data,uint32_t cap,uint32_t *bytes)
+{
+    if(!bytes)return IFS_FS_INVALID;
+    *bytes=0;Volume *v=mounted(handle);if(!v||!key)return IFS_FS_INVALID;
+    if(!same_string(key,IFS_FS_DEVICE_PROPERTY))return IFS_FS_NOT_FOUND;
+    Entry e;int rc=resolve(v,path,&e);if(rc)return rc;
+    if(e.node.type!=IFS_FS_ENTRY_CHAR_DEVICE&&e.node.type!=IFS_FS_ENTRY_BLOCK_DEVICE)return IFS_FS_UNSUPPORTED;
+    if(!data||cap<sizeof(IfsFsDeviceNumberV2))return IFS_FS_NO_SPACE;
+    uint8_t raw[INODE];rc=rd(v,(uint64_t)2*v->block+(uint64_t)(e.node.id-1)*INODE,raw,INODE);if(rc)return rc;
+    uint32_t d=u24(raw+12,v->be);if(d>65535)return IFS_FS_CORRUPT;
+    IfsFsDeviceNumberV2 dev={d>>8,d&255};copy(data,&dev,sizeof(dev));*bytes=sizeof(dev);return IFS_FS_OK;
+}
+static int scrub_impl(void *handle,uint32_t flags,uint64_t *errors)
+{
+    Volume *v=mounted(handle);if(!v||!errors||flags)return IFS_FS_INVALID;
+    int rc=check_impl(handle,0,errors);if(rc)return rc;
+    uint8_t data[MAX_BLOCK];
+    for(uint32_t b=v->first;b<v->blocks;b++)if(v->owned[b/8]&(1u<<(b%8))){
+        if(cancel(v))return IFS_FS_BUSY;
+        rc=rd(v,(uint64_t)b*v->block,data,v->block);if(rc){*errors=1;return rc;}
+    }
+    return IFS_FS_OK;
+}
 #ifndef IFS_BOOT_FIRMWARE
 static void p16(uint8_t *p,uint32_t n,unsigned be){p[be==1?0:1]=(uint8_t)(n>>8);p[be==1?1:0]=(uint8_t)n;}
 static void p32(uint8_t *p,uint32_t n,unsigned be){p16(p+(be?0:2),n>>16,be);p16(p+(be?2:0),n,be);}
@@ -850,7 +880,7 @@ static int tx_new_inode(Tx *t,uint32_t *id,uint8_t **raw)
 static int create_node(void *handle,const char *path,uint32_t type,const char *target)
 {
     Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
-    if(type!=IFS_FS_ENTRY_FILE&&type!=IFS_FS_ENTRY_DIRECTORY&&type!=IFS_FS_ENTRY_LINK)return IFS_FS_UNSUPPORTED;
+    if(type<IFS_FS_ENTRY_FILE||type>IFS_FS_ENTRY_SOCKET)return IFS_FS_UNSUPPORTED;
     unsigned targetlen=0;
     if(type==IFS_FS_ENTRY_LINK){if(!target)return IFS_FS_INVALID;while(target[targetlen]&&targetlen<4096)targetlen++;if(!targetlen||targetlen==4096)return IFS_FS_INVALID;}
     Entry parent;const char *name;uint32_t len,id;uint64_t at;
@@ -862,7 +892,8 @@ static int create_node(void *handle,const char *path,uint32_t type,const char *t
     if(!rc)rc=tx_new_inode(&t,&id,&raw);
     if(!rc){
         int directory=type==IFS_FS_ENTRY_DIRECTORY;
-        p16(raw,directory?0040755u:type==IFS_FS_ENTRY_LINK?0120777u:0100644u,v->be);p16(raw+2,directory?2:1,v->be);
+        static const uint16_t modes[]={0,0100644u,0040755u,0120777u,0020600u,0060600u,0010600u,0140600u};
+        p16(raw,modes[type],v->be);p16(raw+2,directory?2:1,v->be);
         p16(raw+4,parent.node.uid,v->be);p16(raw+6,parent.node.gid,v->be);
         if(directory){
             uint32_t links=u16(dir+2,v->be);if(links==65535)rc=IFS_FS_NO_SPACE;
@@ -895,7 +926,8 @@ static int remove_impl(void *handle,const char *path)
         uint32_t links=u16(raw+2,v->be);
         if(!links||(directory&&links!=2))rc=IFS_FS_CORRUPT;
         else if(directory||links==1){
-            rc=tx_resize(&t,raw,0);if(!rc)zero(raw,INODE);
+            if(e.node.type<IFS_FS_ENTRY_CHAR_DEVICE)rc=tx_resize(&t,raw,0);
+            if(!rc)zero(raw,INODE);
             if(!rc&&directory){uint32_t n=u16(dir+2,v->be);if(n<3)rc=IFS_FS_CORRUPT;else p16(dir+2,n-1,v->be);}
         }else p16(raw+2,links-1,v->be);
         if(!rc)rc=tx_dent(&t,dir,at,0,NULL,0);
@@ -1225,6 +1257,21 @@ static int time_seconds(int64_t ns,uint32_t *seconds)
     if(ns<0||(uint64_t)ns/UINT64_C(1000000000)>UINT32_MAX)return IFS_FS_INVALID;
     *seconds=(uint32_t)(ns/INT64_C(1000000000));return IFS_FS_OK;
 }
+static int device_set_impl(void *handle,const char *path,const char *key,
+                           const void *data,uint32_t bytes,uint32_t flags)
+{
+    Volume *v=mounted(handle);if(!v||!key||!data||bytes!=sizeof(IfsFsDeviceNumberV2)||flags)return IFS_FS_INVALID;
+    if(!same_string(key,IFS_FS_DEVICE_PROPERTY))return IFS_FS_NOT_FOUND;
+    Entry e;int rc=resolve(v,path,&e);if(rc)return rc;
+    if(e.node.type!=IFS_FS_ENTRY_CHAR_DEVICE&&e.node.type!=IFS_FS_ENTRY_BLOCK_DEVICE)return IFS_FS_UNSUPPORTED;
+    IfsFsDeviceNumberV2 dev;copy(&dev,data,sizeof(dev));
+    if(dev.major_number>255||dev.minor_number>255)return IFS_FS_INVALID;
+    Tx t;rc=tx_begin(v,&t);if(rc){tx_end(&t);return rc;}
+    uint8_t *raw;rc=tx_raw_inode(&t,e.node.id,&raw);
+    if(!rc){p24(raw+12,(dev.major_number<<8)|dev.minor_number,v->be);rc=touch(v,raw,4);}
+    if(!rc)rc=tx_commit(&t);
+    tx_end(&t);return rc;
+}
 static int set_metadata_impl(void *handle,const char *path,const IfsFsMetadataV2 *m)
 {
     Volume *v=mounted(handle);if(!v||!m||m->structure_bytes<sizeof(*m)||!m->mask||
@@ -1342,6 +1389,8 @@ static const IfsFsFormatProfileOpsV2 format_profile={
 #endif
 #define WRAP(name,args,call) static int name args{if(!enter())return IFS_FS_BUSY;return leave(call);}
 WRAP(probe,(const IfsFsHostRuntimeV2 *h,uint32_t *v),probe_impl(h,v))
+WRAP(device_get,(void *h,const char *p,const char *k,void *d,uint32_t c,uint32_t *n),device_get_impl(h,p,k,d,c,n))
+WRAP(scrub,(void *h,uint32_t f,uint64_t *e),scrub_impl(h,f,e))
 WRAP(mount,(const IfsFsHostRuntimeV2 *h,void **p,IfsFsVolumeInfoV2 *o),mount_impl(h,p,o))
 WRAP(unmount,(void *p),unmount_impl(p))
 WRAP(stat_path,(void *p,const char *s,IfsFsEntryV2 *o),stat_impl(p,s,o))
@@ -1361,6 +1410,7 @@ WRAP(truncate_path,(void *p,const char *s,uint64_t a),mutate_data(p,s,a,NULL,0,1
 WRAP(create_path,(void *p,const char *s,uint32_t t),create_impl(p,s,t))
 WRAP(remove_path,(void *p,const char *s),remove_impl(p,s))
 WRAP(rename_path,(void *p,const char *s,const char *d),rename_impl(p,s,d))
+WRAP(device_set,(void *h,const char *p,const char *k,const void *d,uint32_t n,uint32_t f),device_set_impl(h,p,k,d,n,f))
 WRAP(set_metadata,(void *p,const char *s,const IfsFsMetadataV2 *m),set_metadata_impl(p,s,m))
 WRAP(symlink_path,(void *p,const char *s,const char *t),symlink_impl(p,s,t))
 WRAP(hardlink_path,(void *p,const char *s,const char *t),hardlink_impl(p,s,t))
@@ -1382,11 +1432,11 @@ static const IfsFsCoreOpsV2 core={
  ,.write=write_path,.truncate=truncate_path,.create=create_path,.remove=remove_path,.rename=rename_path
 #endif
  };
-static const IfsFsVolumeOpsV2 volume={.header={2,sizeof(volume),IFS_FS_GROUP_VOLUME,0,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET|IFS_FS_VOLUME_CHECK
+static const IfsFsVolumeOpsV2 volume={.header={2,sizeof(volume),IFS_FS_GROUP_VOLUME,0,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET|IFS_FS_VOLUME_CHECK|IFS_FS_VOLUME_SCRUB
 #ifndef IFS_BOOT_FIRMWARE
  |IFS_FS_VOLUME_FORMAT|IFS_FS_VOLUME_SYNC|IFS_FS_VOLUME_LABEL_SET|IFS_FS_VOLUME_REPAIR
 #endif
- },.query=query,.label=label_path,.check=check
+ },.query=query,.label=label_path,.check=check,.scrub=scrub
 #ifndef IFS_BOOT_FIRMWARE
  ,.format=format,.sync=sync_volume,.set_label=set_label,.repair=repair_volume
 #endif
@@ -1401,13 +1451,13 @@ static const IfsFsDefragOpsV2 defrag_ops={.header={2,sizeof(defrag_ops),IFS_FS_G
  ,.plan=plan_file,.execute=execute,.verify=verify,.release_plan=release_plan,.recover=repair_volume
 #endif
  };
-static const IfsFsMetadataOpsV2 meta={.header={2,sizeof(meta),IFS_FS_GROUP_METADATA,0,IFS_FS_META_GET_MODE|IFS_FS_META_GET_TIMES|IFS_FS_META_READLINK
+static const IfsFsMetadataOpsV2 meta={.header={2,sizeof(meta),IFS_FS_GROUP_METADATA,0,IFS_FS_META_GET_MODE|IFS_FS_META_GET_TIMES|IFS_FS_META_READLINK|IFS_FS_META_GET_XATTR
 #ifndef IFS_BOOT_FIRMWARE
- |IFS_FS_META_SYMLINK|IFS_FS_META_HARDLINK|IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES
+ |IFS_FS_META_SYMLINK|IFS_FS_META_HARDLINK|IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES|IFS_FS_META_SET_XATTR
 #endif
- },.get=metadata,.readlink=readlink_path
+ },.get=metadata,.get_xattr=device_get,.readlink=readlink_path
 #ifndef IFS_BOOT_FIRMWARE
- ,.symlink=symlink_path,.hardlink=hardlink_path,.set=set_metadata
+ ,.symlink=symlink_path,.hardlink=hardlink_path,.set=set_metadata,.set_xattr=device_set
 #endif
  };
 static const IfsFsGroupHeaderV2 *group(uint32_t id,uint32_t lo,uint32_t hi)

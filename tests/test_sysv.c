@@ -136,6 +136,19 @@ int main(int argc,char **argv)
         char label[8];uint32_t labelbytes;
         assert(vol->label(v,label,sizeof(label),&labelbytes)==0&&labelbytes==6&&!strcmp(label,new_label));
         assert(core->create(v,"/dir",IFS_FS_ENTRY_DIRECTORY)==0);
+        assert(core->create(v,"/dev",IFS_FS_ENTRY_CHAR_DEVICE)==0);
+        IfsFsDeviceNumberV2 device={12,34};uint32_t device_bytes=0;
+        assert(meta->set_xattr(v,"/dev",IFS_FS_DEVICE_PROPERTY,&device,sizeof(device),0)==0);
+        device=(IfsFsDeviceNumberV2){0};
+        assert(meta->get_xattr(v,"/dev",IFS_FS_DEVICE_PROPERTY,&device,sizeof(device),&device_bytes)==0&&device_bytes==sizeof(device)&&device.major_number==12&&device.minor_number==34);
+        assert(core->rename(v,"/dev","/dev2")==0);
+        assert(meta->hardlink(v,"/dev2","/devicealias")==0);
+        assert(core->remove(v,"/dev2")==0);
+        assert(meta->get_xattr(v,"/devicealias",IFS_FS_DEVICE_PROPERTY,&device,sizeof(device),&device_bytes)==0&&device.major_number==12&&device.minor_number==34);
+        assert(core->remove(v,"/devicealias")==0);
+        assert(core->create(v,"/fifo",IFS_FS_ENTRY_FIFO)==0);
+        assert(core->remove(v,"/fifo")==0);
+        assert(vol->scrub(v,0,&errors)==0&&!errors);
         assert(core->create(v,"/dir/file",IFS_FS_ENTRY_FILE)==0);
         IfsFsMetadataV2 metadata={.structure_bytes=sizeof(metadata),.mask=IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES,
           .mode=0100600,.owner=42,.group=123,.accessed_ns=INT64_C(1700000000000000000),
