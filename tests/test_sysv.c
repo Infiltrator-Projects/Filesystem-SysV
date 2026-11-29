@@ -125,12 +125,36 @@ int main(int argc,char **argv)
         assert(core->mount(&h,&v,&i)==0&&v);
         uint64_t initial=i.free_bytes,errors=99;
         assert(vol->check(v,0,&errors)==0&&!errors);
+        assert(vol->set_label(v,"MUTATE")==0);
+        char label[8];uint32_t labelbytes;
+        assert(vol->label(v,label,sizeof(label),&labelbytes)==0&&labelbytes==6&&!strcmp(label,"MUTATE"));
         assert(core->create(v,"/dir",IFS_FS_ENTRY_DIRECTORY)==0);
         assert(core->create(v,"/dir/file",IFS_FS_ENTRY_FILE)==0);
         assert(core->create(v,"/dir/file",IFS_FS_ENTRY_FILE)==IFS_FS_EXISTS);
         uint8_t data[2048],out[2048];for(unsigned j=0;j<sizeof(data);j++)data[j]=(uint8_t)(j*17u+5);
         assert(core->write(v,"/dir/file",0,data,sizeof(data))==0);
         assert(core->read(v,"/dir/file",0,out,sizeof(out))==0&&!memcmp(data,out,sizeof(out)));
+        assert(meta->hardlink(v,"/dir/file","/alias")==0);
+        assert(meta->symlink(v,"/symlink","/dir/file")==0);
+        char target[32];uint32_t targetbytes;
+        assert(meta->readlink(v,"/symlink",target,sizeof(target),&targetbytes)==0&&targetbytes==9&&!strcmp(target,"/dir/file"));
+        assert(core->read(v,"/alias",0,out,sizeof(out))==0&&!memcmp(data,out,sizeof(out)));
+        assert(core->remove(v,"/symlink")==0&&core->remove(v,"/alias")==0);
+        assert(core->create(v,"/frag",IFS_FS_ENTRY_FILE)==0);
+        assert(core->create(v,"/filler",IFS_FS_ENTRY_FILE)==0);
+        for(unsigned j=0;j<12;j++){
+            assert(core->write(v,"/frag",(uint64_t)j*B,data,B)==0);
+            assert(core->write(v,"/filler",(uint64_t)j*B,data,B)==0);
+        }
+        IfsFsExtentV2 extents[20];uint32_t count;
+        assert(defrag->map(v,"/frag",0,extents,20,&count)==0&&count>1);
+        void *plan=NULL;uint64_t moved=0;
+        assert(defrag->plan(v,"/frag",0,&plan)==0&&plan);
+        assert(defrag->execute(v,plan,&moved)==0&&moved==12u*B);
+        assert(defrag->verify(v,plan)==0);defrag->release_plan(v,plan);
+        assert(defrag->map(v,"/frag",0,extents,20,&count)==0&&count==1);
+        for(unsigned j=0;j<12;j++)assert(core->read(v,"/frag",(uint64_t)j*B,out,B)==0&&!memcmp(data,out,B));
+        assert(core->remove(v,"/frag")==0&&core->remove(v,"/filler")==0);
         uint64_t single=10u*B,double_at=(10u+B/4u)*B,triple_at=(10u+B/4u+(B/4u)*(B/4u))*B;
         assert(core->write(v,"/dir/file",single+3,"S",1)==0);
         assert(core->write(v,"/dir/file",double_at+5,"D",1)==0);
@@ -152,6 +176,7 @@ int main(int argc,char **argv)
         assert(core->remove(v,"/a")==0&&core->remove(v,"/b")==0);
         assert(core->unmount(v)==0&&!allocs);
         assert(core->mount(&h,&v,&i)==0&&v);
+        assert(vol->label(v,label,sizeof(label),&labelbytes)==0&&!strcmp(label,"MUTATE"));
         assert(core->read(v,"/moved",0,out,1027)==0&&!memcmp(out,data,1027));
         assert(core->remove(v,"/moved")==0);
         assert(vol->check(v,0,&errors)==0&&!errors);
