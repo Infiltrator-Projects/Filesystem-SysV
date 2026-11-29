@@ -208,6 +208,65 @@ static int scan_ownership(Volume *v,unsigned strict)
         if(!free_zone(v,b)&&!(v->owned[b/8]&(1u<<(b%8))))return IFS_FS_CORRUPT;
     return IFS_FS_OK;
 }
+/* Independently count every native directory reference, including dot
+ * and dotdot. A writable volume must not contain an orphan, inconsistent
+ * link count, multiple directory parents, or a directory parent cycle.
+ * This is distinct from block ownership, which cannot detect namespace
+ * corruption even when every data block is allocated exactly once. */
+typedef struct {uint32_t refs,parent,dotdot;uint16_t mode,links;} Namespace;
+static int check_namespace(Volume *v)
+{
+    size_t bytes=((size_t)v->inodes+1)*sizeof(Namespace);
+    Namespace *ns=v->host.allocate(v->host.context,bytes);
+    if(!ns)return IFS_FS_NO_MEMORY;
+    zero(ns,bytes);int rc=IFS_FS_OK;
+    for(uint32_t id=2;id<=v->inodes;id++){
+        uint8_t raw[INODE];rc=rd(v,(uint64_t)2*v->block+(uint64_t)(id-1)*INODE,raw,INODE);if(rc)goto done;
+        ns[id].mode=(uint16_t)u16(raw,v->be);ns[id].links=(uint16_t)u16(raw+2,v->be);
+    }
+    for(uint32_t id=2;id<=v->inodes;id++){
+        if((ns[id].mode&0170000u)!=0040000u)continue;
+        Node dir;rc=inode(v,id,&dir);if(rc)goto done;
+        unsigned dots=0,parents=0;
+        for(uint64_t at=0;at<dir.tree.bytes;at+=DIRENT){
+            if(cancel(v)){rc=IFS_FS_BUSY;goto done;}
+            uint8_t raw[DIRENT];rc=tree_read(v,&dir.tree,at,raw,DIRENT);if(rc)goto done;
+            uint32_t child=u16(raw,v->be);
+            if(!child)continue;
+            if(child<2||child>v->inodes||!ns[child].mode||!ns[child].links||
+               ns[child].refs==UINT32_MAX){rc=IFS_FS_CORRUPT;goto done;}
+            unsigned n=0;while(n<MAX_NAME&&raw[2+n])n++;
+            if(!n){rc=IFS_FS_CORRUPT;goto done;}
+            for(unsigned j=0;j<n;j++)if(raw[2+j]=='/'||raw[2+j]==92){rc=IFS_FS_CORRUPT;goto done;}
+            ns[child].refs++;
+            if(n==1&&raw[2]=='.'){
+                if(++dots!=1||child!=id){rc=IFS_FS_CORRUPT;goto done;}
+            } else if(n==2&&same(raw+2,"..",2)){
+                if(++parents!=1||(ns[child].mode&0170000u)!=0040000u){rc=IFS_FS_CORRUPT;goto done;}
+                ns[id].dotdot=child;
+            } else if((ns[child].mode&0170000u)==0040000u){
+                if(child==2||ns[child].parent){rc=IFS_FS_CORRUPT;goto done;}
+                ns[child].parent=id;
+            }
+        }
+        if(dots!=1||parents!=1){rc=IFS_FS_CORRUPT;goto done;}
+    }
+    if(ns[2].dotdot!=2||ns[2].parent){rc=IFS_FS_CORRUPT;goto done;}
+    for(uint32_t id=2;id<=v->inodes;id++){
+        if(ns[id].refs!=ns[id].links){rc=IFS_FS_CORRUPT;goto done;}
+        if(id==2||(ns[id].mode&0170000u)!=0040000u)continue;
+        if(!ns[id].parent||ns[id].parent!=ns[id].dotdot){rc=IFS_FS_CORRUPT;goto done;}
+        uint32_t parent=id;
+        for(uint32_t depth=0;parent!=2;depth++){
+            if(depth>=v->inodes||parent<2||parent>v->inodes||!ns[parent].parent){
+                rc=IFS_FS_CORRUPT;goto done;
+            }
+            parent=ns[parent].parent;
+        }
+    }
+done:
+    v->host.release(v->host.context,ns);return rc;
+}
 static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
 {
     if(!ifs_fs_host_v2_valid(h))return IFS_FS_INVALID;
@@ -254,7 +313,8 @@ static int mount_impl(const IfsFsHostRuntimeV2 *h,void **out,IfsFsVolumeInfoV2 *
     if(i==SLOTS||generation==UINTPTR_MAX)return IFS_FS_BUSY;
     int rc=discover(h,&slots[i]);if(rc)return rc;
     if(!(h->capabilities&IFS_FS_HOST_READ_ONLY)){
-        rc=scan_ownership(&slots[i],1);if(rc){dispose(&slots[i]);return rc;}
+        rc=scan_ownership(&slots[i],1);if(!rc)rc=check_namespace(&slots[i]);
+        if(rc){dispose(&slots[i]);return rc;}
     }
     slots[i].token=++generation;*out=(void *)slots[i].token;info(&slots[i],o);return IFS_FS_OK;
 }
@@ -347,7 +407,9 @@ static int label_impl(void *p,char *out,uint32_t cap,uint32_t *n)
 static int check_impl(void *p,uint32_t flags,uint64_t *errors)
 {
     Volume *v=mounted(p);if(!v||!errors||flags)return IFS_FS_INVALID;
-    *errors=0;int rc=scan_ownership(v,1);if(rc==IFS_FS_CORRUPT)*errors=1;return rc;
+    *errors=0;int rc=scan_ownership(v,1);if(!rc)rc=check_namespace(v);
+    if(rc==IFS_FS_CORRUPT)*errors=1;
+    return rc;
 }
 static unsigned zone_state(Volume *v,uint64_t at,uint64_t *end)
 {
@@ -442,7 +504,7 @@ static int tx_begin(Volume *v,Tx *t)
     zero(t,sizeof(*t));t->v=v;
     if(!v)return IFS_FS_INVALID;
     if(v->host.capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
-    int rc=scan_ownership(v,1);if(rc)return rc;
+    int rc=scan_ownership(v,1);if(!rc)rc=check_namespace(v);if(rc)return rc;
     rc=rd(v,512,t->sb,512);if(rc)return rc;
     size_t n=(v->blocks+7u)/8;t->free=v->host.allocate(v->host.context,n);
     if(!t->free)return IFS_FS_NO_MEMORY;
@@ -567,7 +629,10 @@ static int tx_commit(Tx *t)
     uint32_t total=0,n=0;unsigned off=v->r4?216:210;
     zero(t->sb+off,200);
     for(uint32_t id=3;id<=v->inodes;id++){
-        uint8_t *raw;int rc=tx_raw_inode(t,id,&raw);if(rc)return rc;
+        uint8_t stored[INODE],*raw=stored;uint64_t at=inode_at(v,id);
+        Change *p=t->head;while(p&&p->b!=at/v->block)p=p->next;
+        if(p)raw=p->bytes+at%v->block;
+        else {int rc=rd(v,at,stored,INODE);if(rc)return rc;}
         if(!u16(raw,v->be)&&!u16(raw+2,v->be)){total++;if(n<100)p16(t->sb+off+2*n++,id,v->be);}
     }
     p16(t->sb+(v->r4?212:208),n,v->be);p16(t->sb+(v->r4?436:430),total,v->be);
@@ -581,6 +646,7 @@ static int tx_commit(Tx *t)
     uint8_t *old=v->free_map;v->free_map=t->free;t->free=old;
     rc=build_free(v,t->sb);if(!rc)rc=flush(v);
     if(!rc)rc=scan_ownership(v,1);
+    if(!rc)rc=check_namespace(v);
     if(!rc)rc=wr(v,512,t->sb,512);
     if(!rc)rc=flush(v);
     if(!rc){v->stale=0;v->revision++;copy(v->label,t->sb+(v->r4?440:432),6);}
