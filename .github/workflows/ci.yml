@@ -38,8 +38,8 @@ jobs:
             done
           done
           cc -std=c11 -Wall -Wextra -Werror -I Libraries/include tests/vintage_media.c -ldl -o build/vintage_media
-          build/vintage_media ./build/SYSV.so build/original-pdp.img
-          build/vintage_media ./build/SYSV.so build/original-xenix.img
+          build/vintage_media ./build/SYSV.so build/original-pdp.img pdp
+          build/vintage_media ./build/SYSV.so build/original-xenix.img xenix
       - name: Independent original V7 image exchange (test only)
         run: |
           set -eu
