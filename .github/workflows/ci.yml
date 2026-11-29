@@ -171,8 +171,11 @@ jobs:
           find build/isc-headers/media -type f -name '*.dd' -print0 | while IFS= read -r -d '' img; do
             i=$((i+1))
             printf 'ISC MEDIA %s %s\n' "$i" "$img"
-            build/isc-headers/extract "$img" "build/isc-headers/objects/disk-$i" | grep -E 'ISC filesystem|ISC compressed|ISC floppy entry.*(cb|install|[Ss]5[Ll]|mkfs|fsdb|[Zz]$)|ISC inode' | head -n 160 || :
+            build/isc-headers/extract "$img" "build/isc-headers/objects/disk-$i" | grep -E 'ISC filesystem|ISC compressed|ISC targeted|ISC floppy entry.*(cb|install|[Ss]5[Ll]|mkfs|fsdb|[Zz]$)|ISC inode' | head -n 1000 || :
           done
+          # The original boot-disk decompressor and sample .lzw files
+          # are retained only in this disposable evidence directory.
+          find build/isc-headers/objects -type f -name '*.bin' -print0 | xargs -0 file | grep -E 'COFF|compress' | head -n 80 || :
           for f in build/isc-headers/objects/*.bin; do
             test -f "$f" || continue
             if gzip -dc "$f" > "$f.unpacked" 2>/dev/null; then

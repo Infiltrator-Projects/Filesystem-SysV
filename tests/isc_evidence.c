@@ -55,6 +55,28 @@ static void fs(const unsigned char *p,size_t n,const char *prefix,size_t base)
     if(first<3||first>=blocks||blocks>n/b||(first-2)>65535u/(b/64))return;
     printf("ISC filesystem base=%zu magic=%08x type=%u first=%u blocks=%u S5L=%u\n",base,u32(sb+504),u32(sb+508),first,blocks,long_names);
     unsigned dirs=0;
+    /* Locate the original installed utility and header names from
+     * directory records before extracting the associated inode. */
+    unsigned char selected[65536]={0};
+    if(n<=2u*1024u*1024u&&!long_names)for(uint32_t id=2;id<=(first-2)*b/64;id++){
+        const unsigned char *ino=p+2*b+(id-1)*64;
+        uint32_t len=u32(ino+8);
+        if((u16(ino)&0170000u)!=0040000u||len>n)continue;
+        for(uint32_t off=0;off+16<=len;off+=16){
+            uint32_t z=zone(p,blocks,b,first,ino,off/b);
+            if(z<first||z>=blocks)break;
+            const unsigned char *d=p+(size_t)z*b+off%b;uint32_t child=u16(d);
+            char name[15];memcpy(name,d+2,14);name[14]=0;
+            if(!child)continue;
+            if(strstr(name,".lzw")||strstr(name,"fromlzw")||strstr(name,"tolzw")||
+               strstr(name,"dir.h")||strstr(name,"filsys")||strstr(name,"s5l")){
+                selected[child]=1;
+                if(strstr(name,"dir.h")||strstr(name,"fromlzw")||strstr(name,"mkfs")||
+                   strstr(name,"fsdb")||strstr(name,"filsys")||strstr(name,"s5l"))
+                    printf("ISC targeted entry %u %s\n",child,name);
+            }
+        }
+    }
     for(uint32_t id=1;id<=(first-2)*b/64;id++){
         const unsigned char *ino=p+2*b+(id-1)*64;
         uint32_t mode=u16(ino)&0170000u,len=u32(ino+8);
@@ -73,6 +95,12 @@ static void fs(const unsigned char *p,size_t n,const char *prefix,size_t base)
                 uint32_t child=u16(data+off);
                 if(child)printf("ISC floppy entry parent=%u inode=%u name=%.14s\n",id,child,data+off+2);
             }
+        }
+        if(ok&&mode==0100000u&&selected[id]){
+            save(prefix,id,data,len);
+            printf("ISC targeted inode %u size=%u prefix=",id,len);
+            for(unsigned k=0;k<len&&k<24;k++)printf("%02x",data[k]);
+            puts("");
         }
         if(ok&&mode==0100000u&&n<=2u*1024u*1024u&&len>3&&
            data[0]==0x1f&&(data[1]==0x9d||data[1]==0x8b)){
