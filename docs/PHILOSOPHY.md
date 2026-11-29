@@ -1,10 +1,12 @@
 # Engineering Philosophy
 
-Filesystem-SysV adopts the [Infiltrator Engineering Philosophy](https://github.com/Infiltrator-Projects/Libraries/blob/main/docs/PHILOSOPHY.md). Engineering excellence, reliability, disciplined simplicity and postgraduate-level reasoning govern source and documentation.
+> **Current repository boundary — System V Release 4 (S5).** This repository retains the pre-separation combined engine pending extraction. Its intended scope is R4 and the assigned SCO/ISC native variants (including AFS/EAFS and long-name extensions); their existing implementation limits remain applicable. R2, pre-signature PDP-11 System V, UNIX V7, COHERENT, XENIX System V, Tandy 68000 XENIX and V7-derived XENIX now have separate repository targets. Block size and byte order remain native modes. Neither the old combined release nor its completion record establishes completion of the separated R4 provider. Its existing `sysv` identity, `SYSV.so` and installation references are historical/current combined-build names pending code and package migration; no renamed binary or new release is claimed.
+
+Filesystem-SysV-R4 adopts the [Infiltrator Engineering Philosophy](https://github.com/Infiltrator-Projects/Libraries/blob/main/docs/PHILOSOPHY.md). Engineering excellence, reliability, disciplined simplicity and postgraduate-level reasoning govern source and documentation.
 
 ## Ownership and ABI
 
-One format, one native C/C++ engine, one distributable SYSV.so. Common owns the [V2 ABI](https://github.com/Infiltrator-Projects/Libraries/blob/main/docs/FILESYSTEM_COMMON_ABI_V2.md). BOOT, Kernel, Files, Disks, Setup, Test Media and Defragmenter consume it; no legacy ABI, FUSE, duplicate parser or separate format driver. Hosted and freestanding profiles require independent validation.
+One assigned format family, one native C/C++ engine, one distributable Common V2 shared object; the existing combined build must be separated before this contract is satisfied. Common owns the [V2 ABI](https://github.com/Infiltrator-Projects/Libraries/blob/main/docs/FILESYSTEM_COMMON_ABI_V2.md). BOOT, Kernel, Files, Disks, Setup, Test Media and Defragmenter consume it; no legacy ABI, FUSE, duplicate parser or separate format driver. Hosted and freestanding profiles require independent validation.
 
 ## Integrity and failure
 
