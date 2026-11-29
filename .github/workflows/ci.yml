@@ -26,6 +26,17 @@ jobs:
           ref: fcbc8e99475c176643c891220aceb8d236690868
           path: v7-oracle
           persist-credentials: false
+      - name: Inspect archived original System V and Xenix geometry
+        run: |
+          set -eu
+          curl -fLsS --retry 2 --max-time 45 "https://raw.githubusercontent.com/ryanwoodsmall/oldsysv/e68293af91e2dc39f5f29c20d7e429f9e0cabc75/sysv-pdp11_tape/root.image" -o build/original-pdp.img
+          curl -fLsS --retry 2 --max-time 45 "https://raw.githubusercontent.com/gattilorenz/xenix-bins/3812d85ea06ce18c72c95b39ef6ce013f6c54d61/Xenix%20recovery%20bootable%20disk.img" -o build/original-xenix.img
+          for img in build/original-pdp.img build/original-xenix.img; do
+            echo "ARCHIVE $img"; file "$img"; stat -c %s "$img"
+            for off in 512 928 1000 1024 1640 2040 2112; do
+              echo "OFFSET $off"; od -An -v -tx1 -j "$off" -N 32 "$img"
+            done
+          done
       - name: Independent original V7 image exchange (test only)
         run: |
           set -eu
