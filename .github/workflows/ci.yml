@@ -14,11 +14,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Infiltrator-Projects/Libraries
-          ref: 225e640ebed5351b1481bfbeef1a6144ca5146e7
+          ref: b3d162e023c66893115e55f36827dea578cb3a7a
           path: Libraries
           persist-credentials: false
       - run: |
-          test "$(git hash-object Libraries/include/infiltratr/filesystem_module_v2.h)" = 90730b68a53ecf6a6e304c789501f29c17c728c7
+          test "$(git hash-object Libraries/include/infiltratr/filesystem_module_v2.h)" = 8e2560de76903a5b568fb88151054fa44c892f8e
           make check
           make clean
           make CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" check
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Infiltrator-Projects/Libraries
-          ref: 225e640ebed5351b1481bfbeef1a6144ca5146e7
+          ref: b3d162e023c66893115e55f36827dea578cb3a7a
           path: Libraries
           persist-credentials: false
       - name: Build, test and publish the exact native provider

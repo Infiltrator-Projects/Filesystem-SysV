@@ -72,9 +72,10 @@ static int tree_valid(const Volume *v,const Tree *t)
  * represent genuine sparse regular-file holes, never missing directory
  * or symlink metadata. Every nonzero pointer is checked against the
  * actual free-list map, and repeated indirect blocks are rejected. */
-static int physical(const Volume *v,const Tree *t,uint64_t logical,uint32_t *out)
+static int physical_run(const Volume *v,const Tree *t,uint64_t logical,uint32_t *out,uint64_t *span_out)
 {
     if(!tree_valid(v,t)||logical>=(t->bytes+v->block-1)/v->block)return IFS_FS_CORRUPT;
+    *span_out=1;
     uint32_t fan=v->block/4,b=0,seen[3];unsigned depth=0;
     uint64_t divisor=1;
     if(logical<10)b=t->ptr[logical];
@@ -89,7 +90,7 @@ static int physical(const Volume *v,const Tree *t,uint64_t logical,uint32_t *out
     }
     uint8_t data[MAX_BLOCK];
     for(unsigned i=0;;++i){
-        if(!b){if(t->type!=IFS_FS_ENTRY_FILE)return IFS_FS_CORRUPT;*out=0;return IFS_FS_OK;}
+        if(!b){if(t->type!=IFS_FS_ENTRY_FILE)return IFS_FS_CORRUPT;*out=0;*span_out=divisor-logical%divisor;return IFS_FS_OK;}
         if(!usable(v,b))return IFS_FS_CORRUPT;
         for(unsigned j=0;j<i;++j)if(seen[j]==b)return IFS_FS_CORRUPT;
         if(i==depth){*out=b;return IFS_FS_OK;}
@@ -100,6 +101,8 @@ static int physical(const Volume *v,const Tree *t,uint64_t logical,uint32_t *out
         b=u32(data+4*idx,v->be);
     }
 }
+static int physical(const Volume *v,const Tree *t,uint64_t logical,uint32_t *out)
+{uint64_t span;return physical_run(v,t,logical,out,&span);}
 static int tree_read(const Volume *v,const Tree *t,uint64_t at,void *out,uint32_t n)
 {
     if((!out&&n)||at>t->bytes||n>t->bytes-at)return IFS_FS_INVALID;
@@ -557,21 +560,17 @@ static int map_impl(void *p,const char *path,uint64_t first,IfsFsExtentV2 *out,u
     Entry e;int rc=resolve(v,path,&e);if(rc)return rc;
     if(e.node.type!=IFS_FS_ENTRY_FILE)return IFS_FS_UNSUPPORTED;
     uint64_t count=(e.node.tree.bytes+v->block-1)/v->block,index=0;
-    /* The ABI has no hole flag; do not report fictional physical offsets. */
-    for(uint64_t i=0;i<count;i++){
-        uint32_t b;rc=physical(v,&e.node.tree,i,&b);if(rc)return rc;
-        if(!b)return IFS_FS_UNSUPPORTED;
-    }
-    for(uint64_t i=0;i<count;){
-        uint32_t b;rc=physical(v,&e.node.tree,i,&b);if(rc){*written=0;return rc;}
-        uint64_t j=i+1;
-        for(;j<count;j++){
-            uint32_t next;rc=physical(v,&e.node.tree,j,&next);if(rc){*written=0;return rc;}
-            if(next!=b+j-i)break;
+    for(uint64_t i=0;i<count&&*written<cap;){
+        uint32_t b;uint64_t span;rc=physical_run(v,&e.node.tree,i,&b,&span);if(rc){*written=0;return rc;}
+        uint64_t j=i+span;if(j>count)j=count;
+        for(;j<count;){
+            uint32_t next;rc=physical_run(v,&e.node.tree,j,&next,&span);if(rc){*written=0;return rc;}
+            if(b?(!next||next!=b+j-i):next!=0)break;
+            j+=span;if(j>count)j=count;
         }
-        if(index++>=first&&*written<cap){
+        if(index++>=first){
             uint64_t end=j*v->block;if(end>e.node.tree.bytes)end=e.node.tree.bytes;
-            out[(*written)++]=(IfsFsExtentV2){i*v->block,v->prefix+(uint64_t)b*v->block,end-i*v->block,0,0};
+            out[(*written)++]=(IfsFsExtentV2){i*v->block,b?v->prefix+(uint64_t)b*v->block:0,end-i*v->block,b?0:IFS_FS_EXTENT_HOLE,0};
         }
         i=j;
     }
@@ -772,8 +771,14 @@ static int tx_commit(Tx *t)
     else dirty[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0:1);
     v->stale=1;
     rc=wr(v,v->super_at,dirty,l->bytes);if(!rc)rc=flush(v);if(rc)return rc;
+    /* Newly allocated data must be durable before existing pointers
+     * can reference it. The dirty marker protects the old free chain. */
+    for(Change *p=t->head;p;p=p->next)if(p->b>=v->first&&free_zone(v,p->b)&&!tx_is_free(t,p->b)){
+        rc=wr(v,(uint64_t)p->b*v->block,p->bytes,v->block);if(rc)return rc;
+    }
+    rc=flush(v);if(rc)return rc;
     for(Change *p=t->head;p;p=p->next){
-        if(p->b>=v->first&&tx_is_free(t,p->b))continue;
+        if(p->b>=v->first&&(tx_is_free(t,p->b)||free_zone(v,p->b)))continue;
         rc=wr(v,(uint64_t)p->b*v->block,p->bytes,v->block);if(rc)return rc;
     }
     uint8_t *old=v->free_map;v->free_map=t->free;t->free=old;
@@ -981,7 +986,8 @@ static int sync_impl(void *handle)
     Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
     return (v->host.capabilities&IFS_FS_HOST_READ_ONLY)?IFS_FS_OK:flush(v);
 }
-typedef struct {uint64_t revision;uint32_t id,size,blocks,start;unsigned done;uint8_t data[];} Plan;
+typedef struct {uint32_t logical,old;} RelocBlock;
+typedef struct {uint64_t revision;uint32_t id,size,blocks,start;unsigned done;RelocBlock entries[];} Plan;
 static int plan_impl(void *handle,const char *path,uint32_t policy,void **out)
 {
     if(!out)return IFS_FS_INVALID;
@@ -990,13 +996,12 @@ static int plan_impl(void *handle,const char *path,uint32_t policy,void **out)
     Entry e;int rc=resolve(v,path,&e);if(rc)return rc;
     if(e.node.type!=IFS_FS_ENTRY_FILE)return IFS_FS_UNSUPPORTED;
     rc=scan_ownership(v,1);if(rc)return rc;
-    uint64_t count=(e.node.tree.bytes+v->block-1)/v->block;
-    if(count>v->blocks-v->first||e.node.tree.bytes>SIZE_MAX-sizeof(Plan))return IFS_FS_UNSUPPORTED;
-    unsigned fragmented=0;uint32_t start=0;
-    for(uint32_t i=0;i<count;i++){
-        uint32_t b;rc=physical(v,&e.node.tree,i,&b);if(rc)return rc;
-        if(!b)return IFS_FS_UNSUPPORTED;
-        if(!i)start=b;else if(b!=start+i)fragmented=1;
+    uint64_t logical=(e.node.tree.bytes+v->block-1)/v->block;
+    uint32_t count=0,start=0;unsigned fragmented=0;
+    for(uint64_t i=0;i<logical;){
+        uint32_t b;uint64_t span;rc=physical_run(v,&e.node.tree,i,&b,&span);if(rc)return rc;
+        if(b){if(!count)start=b;else if(b!=start+count)fragmented=1;count++;}
+        i+=span;
     }
     if(fragmented){
         start=0;uint32_t run=0;
@@ -1005,12 +1010,25 @@ static int plan_impl(void *handle,const char *path,uint32_t policy,void **out)
         }
         if(!start)return IFS_FS_NO_SPACE;
     }
-    Plan *p=v->host.allocate(v->host.context,sizeof(*p)+(size_t)e.node.tree.bytes);
+    if(count>(SIZE_MAX-sizeof(Plan))/(sizeof(RelocBlock)+v->block))return IFS_FS_NO_MEMORY;
+    Plan *p=v->host.allocate(v->host.context,sizeof(*p)+(size_t)count*(sizeof(RelocBlock)+v->block));
     if(!p)return IFS_FS_NO_MEMORY;
     *p=(Plan){.revision=v->revision,.id=e.node.id,.size=(uint32_t)e.node.tree.bytes,
-      .blocks=(uint32_t)count,.start=start,.done=!fragmented};
-    rc=tree_read(v,&e.node.tree,0,p->data,p->size);
-    if(rc){v->host.release(v->host.context,p);return rc;}
+      .blocks=count,.start=start,.done=!fragmented};
+    uint8_t *data=(uint8_t*)(p->entries+count);uint32_t rank=0;
+    for(uint64_t i=0;i<logical;){
+        uint32_t b;uint64_t span;rc=physical_run(v,&e.node.tree,i,&b,&span);if(rc)break;
+        if(b){
+            if(rank>=count){rc=IFS_FS_CORRUPT;break;}
+            p->entries[rank]=(RelocBlock){(uint32_t)i,b};
+            uint64_t n=p->size-i*v->block;if(n>v->block)n=v->block;
+            uint8_t *dest=data+(size_t)rank*v->block;zero(dest,v->block);
+            rc=rd(v,(uint64_t)b*v->block,dest,(uint32_t)n);if(rc)break;
+            rank++;
+        }
+        i+=span;
+    }
+    if(rc||rank!=count){v->host.release(v->host.context,p);return rc?rc:IFS_FS_CORRUPT;}
     v->plan=p;*out=p;return IFS_FS_OK;
 }
 /* Reserve all contiguous data blocks before building the indirect tree.
@@ -1049,21 +1067,25 @@ static int execute_impl(void *handle,void *plan,uint64_t *moved)
     if(p->done)return IFS_FS_OK;
     Tx t;int rc=tx_begin(v,&t);if(rc){tx_end(&t);return rc;}
     uint8_t *raw;rc=tx_raw_inode(&t,p->id,&raw);
-    if(!rc)rc=tx_resize(&t,raw,0);
     if(!rc)for(uint32_t i=0;i<p->blocks;i++){
         uint32_t b=p->start+i;
         if(b>=v->blocks||!free_zone(v,b)){rc=IFS_FS_BUSY;break;}
         t.free[b/8]&=(uint8_t)~(1u<<(b%8));
     }
+    uint8_t *proof=(uint8_t*)(p->entries+p->blocks);uint64_t total=0;
     if(!rc)for(uint32_t i=0;i<p->blocks;i++){
-        uint32_t b=p->start+i;uint8_t *data;
-        rc=tx_get(&t,b,&data);if(rc)break;
-        uint32_t n=p->size-i*v->block;if(n>v->block)n=v->block;
-        zero(data,v->block);copy(data,p->data+i*v->block,n);
-        rc=tx_reloc_pointer(&t,raw,i,b);if(rc)break;
+        uint32_t b=p->start+i,logical=p->entries[i].logical,old;
+        rc=tx_pointer(&t,raw,logical,0,&old);if(rc)break;
+        if(old!=p->entries[i].old||!old){rc=IFS_FS_CORRUPT;break;}
+        uint8_t *data;rc=tx_get(&t,b,&data);if(rc)break;
+        copy(data,proof+(size_t)i*v->block,v->block);
+        rc=tx_reloc_pointer(&t,raw,logical,b);if(rc)break;
+        t.free[old/8]|=(uint8_t)(1u<<(old%8));
+        uint64_t n=p->size-(uint64_t)logical*v->block;if(n>v->block)n=v->block;
+        total+=n;
     }
-    if(!rc){p32(raw+8,p->size,v->be);rc=tx_commit(&t);}
-    if(!rc){p->revision=v->revision;p->done=1;*moved=p->size;}
+    if(!rc)rc=tx_commit(&t);
+    if(!rc){p->revision=v->revision;p->done=1;*moved=total;}
     tx_end(&t);return rc;
 }
 static int verify_impl(void *handle,void *plan)
@@ -1072,15 +1094,20 @@ static int verify_impl(void *handle,void *plan)
     Plan *p=plan;if(!p->done||p->revision!=v->revision)return IFS_FS_BUSY;
     Node n;int rc=inode(v,p->id,&n);if(rc)return rc;
     if(n.tree.bytes!=p->size)return IFS_FS_CORRUPT;
-    uint8_t data[MAX_BLOCK];
-    for(uint32_t i=0;i<p->blocks;i++){
-        uint32_t b;rc=physical(v,&n.tree,i,&b);if(rc)return rc;
-        if(b!=p->start+i)return IFS_FS_CORRUPT;
-        uint32_t len=p->size-i*v->block;if(len>v->block)len=v->block;
-        rc=rd(v,(uint64_t)b*v->block,data,len);if(rc)return rc;
-        if(!same(data,p->data+i*v->block,len))return IFS_FS_CORRUPT;
+    uint8_t data[MAX_BLOCK];const uint8_t *proof=(const uint8_t*)(p->entries+p->blocks);
+    uint64_t logical=(n.tree.bytes+v->block-1)/v->block;uint32_t rank=0;
+    for(uint64_t i=0;i<logical;){
+        uint32_t b;uint64_t span;rc=physical_run(v,&n.tree,i,&b,&span);if(rc)return rc;
+        if(b){
+            if(rank>=p->blocks||p->entries[rank].logical!=i||b!=p->start+rank)return IFS_FS_CORRUPT;
+            uint64_t len=p->size-i*v->block;if(len>v->block)len=v->block;
+            rc=rd(v,(uint64_t)b*v->block,data,(uint32_t)len);if(rc)return rc;
+            if(!same(data,proof+(size_t)rank*v->block,(size_t)len))return IFS_FS_CORRUPT;
+            rank++;
+        }else if(rank<p->blocks&&p->entries[rank].logical<i+span)return IFS_FS_CORRUPT;
+        i+=span;
     }
-    return IFS_FS_OK;
+    return rank==p->blocks?IFS_FS_OK:IFS_FS_CORRUPT;
 }
 static void release_plan(void *handle,void *plan)
 {
