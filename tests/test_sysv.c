@@ -341,5 +341,51 @@ int main(int argc,char **argv)
         p32(disk+512+500,0xbadbc14bu);uint32_t variant=99;
         assert(core->probe(&h,&variant)==IFS_FS_UNSUPPORTED&&!variant&&!allocs);
     }
+    /* A clean state is not proof of a sound allocator. Recover the
+     * free chain from the independently checked inode graph, and refuse
+     * a duplicate namespace even when every inode has the right link count. */
+    if(hosted)for(big=0;big<2;big++){
+        sector=512;B=1024;memset(disk,0,sizeof disk);
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
+          .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
+          .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
+          .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
+        assert(vol->format(&h,3+big,"REPAIR",0)==0);
+        void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(core->create(v,"/first",IFS_FS_ENTRY_FILE)==0);
+        assert(core->write(v,"/first",0,"PRESERVE",8)==0);
+        assert(core->create(v,"/other",IFS_FS_ENTRY_FILE)==0);
+        assert(vol->query(v,&i)==0);
+        uint64_t freebytes=i.free_bytes;
+        assert(core->unmount(v)==0&&!allocs);
+        memcpy(saved,disk,sizeof disk);
+        p16(disk+512+8,51);
+        uint32_t variant=99;
+        assert(core->probe(&h,&variant)==IFS_FS_CORRUPT&&!variant&&!allocs);
+        assert(core->mount(&h,&v,&i)==0&&v);
+        uint64_t repaired=0,errors=0;
+        assert(vol->check(v,0,&errors)==IFS_FS_CORRUPT&&errors==1);
+        assert(core->write(v,"/first",0,"X",1)==IFS_FS_BUSY);
+        /* Crash after dirty marker publication, before the rebuild. */
+        fail_write_after=1;
+        assert(vol->repair(v,0,&repaired)==IFS_FS_IO_ERROR&&!repaired);
+        fail_write_after=-1;
+        assert(core->unmount(v)==0&&!allocs);
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(vol->repair(v,0,&repaired)==0&&repaired==1);
+        assert(vol->check(v,0,&errors)==0&&!errors);
+        char out[8];assert(core->read(v,"/first",0,out,8)==0&&!memcmp(out,"PRESERVE",8));
+        assert(vol->query(v,&i)==0&&i.free_bytes==freebytes);
+        assert(core->unmount(v)==0&&!allocs);
+        assert(core->probe(&h,&variant)==0&&variant==3+big);
+        /* Byte-authored duplicate names without cross-linked blocks. */
+        memcpy(disk,saved,sizeof disk);
+        unsigned first_data=2+(sizeof disk/B)/32;
+        uint8_t *root=disk+first_data*B;
+        assert(!memcmp(root+2*16+2,"first",5)&&!memcmp(root+3*16+2,"other",5));
+        memcpy(root+3*16+2,root+2*16+2,14);
+        assert(core->mount(&h,&v,&i)==IFS_FS_CORRUPT&&!v&&!allocs);
+    }
     puts("SysV R2/R4, endian, geometry, free-chain, sparse and indirect reads and native mutations PASS");dlclose(lib);return 0;
 }
