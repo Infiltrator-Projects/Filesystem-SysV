@@ -1209,8 +1209,14 @@ static int tx_commit(Tx *t)
         if(p->b>=v->first&&(tx_is_free(t,p->b)||free_zone(v,p->b)))continue;
         rc=wr(v,(uint64_t)p->b*v->block,p->bytes,v->block);if(rc)return rc;
     }
+    /* An overwrite, rename or metadata-only operation often changes no
+     * allocation. Retain the native free stack and every link block in
+     * that case; rebuilding it would add unnecessary writes and failure
+     * windows. The pre/post ownership checks remain mandatory. */
+    int allocation_changed=!same(v->free_map,t->free,(v->blocks+7u)/8u);
     uint8_t *old=v->free_map;v->free_map=t->free;t->free=old;
-    rc=build_free(v,t->sb);if(!rc)rc=flush(v);
+    if(allocation_changed)rc=build_free(v,t->sb);
+    if(!rc)rc=flush(v);
     if(!rc)rc=scan_ownership(v,1);
     if(!rc)rc=check_namespace(v);
     if(!rc)rc=wr(v,v->super_at,t->sb,l->bytes);
