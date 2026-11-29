@@ -235,7 +235,7 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
     *out=v;return IFS_FS_OK;
 }
 static Volume *mounted(void *p)
-{if(p)for(unsigned i=0;i<SLOTS;++i)if(slots[i].token==(uintptr_t)p)return &slots[i];return NULL;}
+{if(p)for(unsigned i=0;i<SLOTS;++i)if(slots[i].token==(uintptr_t)p&&!slots[i].stale)return &slots[i];return NULL;}
 static void info(const Volume *v,IfsFsVolumeInfoV2 *o)
 {*o=(IfsFsVolumeInfoV2){.structure_bytes=sizeof(*o),.variant=v->variant,.max_name_bytes=MAX_NAME,
 .block_bytes=v->block,.total_bytes=(uint64_t)v->blocks*v->block,.free_bytes=(uint64_t)v->free_blocks*v->block};}
@@ -245,14 +245,19 @@ static int mount_impl(const IfsFsHostRuntimeV2 *h,void **out,IfsFsVolumeInfoV2 *
 {
     if(!out||!o||o->structure_bytes<sizeof(*o))return IFS_FS_INVALID;
     *out=NULL;if(!ifs_fs_host_v2_valid(h))return IFS_FS_INVALID;
+#ifdef IFS_BOOT_FIRMWARE
     if(!(h->capabilities&IFS_FS_HOST_READ_ONLY))return IFS_FS_ACCESS;
+#endif
     unsigned i=0;while(i<SLOTS&&slots[i].token)++i;
     if(i==SLOTS||generation==UINTPTR_MAX)return IFS_FS_BUSY;
     int rc=discover(h,&slots[i]);if(rc)return rc;
+    if(!(h->capabilities&IFS_FS_HOST_READ_ONLY)){
+        rc=scan_ownership(&slots[i],1);if(rc){dispose(&slots[i]);return rc;}
+    }
     slots[i].token=++generation;*out=(void *)slots[i].token;info(&slots[i],o);return IFS_FS_OK;
 }
 static int unmount_impl(void *p)
-{Volume *v=mounted(p);if(!v)return IFS_FS_INVALID;dispose(v);return IFS_FS_OK;}
+{if(p)for(unsigned i=0;i<SLOTS;i++)if(slots[i].token==(uintptr_t)p){dispose(&slots[i]);return IFS_FS_OK;}return IFS_FS_INVALID;}
 static int child(const Volume *v,const Node *dir,const char *name,uint32_t length,uint32_t index,Entry *out)
 {
     if(dir->type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_NOT_FOUND;
@@ -423,6 +428,307 @@ static int build_free(Volume *v,uint8_t sb[512])
     p32(sb+(v->r4?432:426),total,v->be);v->free_blocks=total;
     return IFS_FS_OK;
 }
+/* Native SysV metadata has no journal. Stage all changed blocks in
+ * memory and mark the native superblock dirty durably before writing any
+ * allocation or inode changes. On interruption refuse further access;
+ * never describe an interrupted transaction as a clean volume. */
+typedef struct Change {struct Change *next;uint32_t b;uint8_t bytes[MAX_BLOCK];} Change;
+typedef struct {Volume *v;Change *head;uint8_t *free;uint8_t sb[512];} Tx;
+static uint64_t inode_at(Volume *v,uint32_t id){return (uint64_t)2*v->block+(uint64_t)(id-1)*INODE;}
+static int tx_begin(Volume *v,Tx *t)
+{
+    zero(t,sizeof(*t));t->v=v;
+    if(!v)return IFS_FS_INVALID;
+    if(v->host.capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
+    int rc=scan_ownership(v,1);if(rc)return rc;
+    rc=rd(v,512,t->sb,512);if(rc)return rc;
+    size_t n=(v->blocks+7u)/8;t->free=v->host.allocate(v->host.context,n);
+    if(!t->free)return IFS_FS_NO_MEMORY;
+    copy(t->free,v->free_map,n);return IFS_FS_OK;
+}
+static void tx_end(Tx *t)
+{
+    if(!t->v)return;
+    while(t->head){Change *p=t->head;t->head=p->next;t->v->host.release(t->v->host.context,p);}
+    if(t->free)t->v->host.release(t->v->host.context,t->free);
+}
+static int tx_get(Tx *t,uint32_t b,uint8_t **out)
+{
+    Volume *v=t->v;
+    if(b<2||b>=v->blocks)return IFS_FS_CORRUPT;
+    for(Change *p=t->head;p;p=p->next)if(p->b==b){*out=p->bytes;return IFS_FS_OK;}
+    Change *p=v->host.allocate(v->host.context,sizeof(*p));if(!p)return IFS_FS_NO_MEMORY;
+    int rc=rd(v,(uint64_t)b*v->block,p->bytes,v->block);
+    if(rc){v->host.release(v->host.context,p);return rc;}
+    p->b=b;p->next=t->head;t->head=p;*out=p->bytes;return IFS_FS_OK;
+}
+static int tx_raw_inode(Tx *t,uint32_t id,uint8_t **raw)
+{
+    Volume *v=t->v;if(!id||id>v->inodes)return IFS_FS_CORRUPT;
+    uint64_t at=inode_at(v,id);uint8_t *p;
+    int rc=tx_get(t,(uint32_t)(at/v->block),&p);if(!rc)*raw=p+at%v->block;return rc;
+}
+static int tx_is_free(Tx *t,uint32_t b){return t->free[b/8]&(1u<<(b%8));}
+static int tx_allocate(Tx *t,uint32_t *out)
+{
+    Volume *v=t->v;
+    for(uint32_t b=v->first;b<v->blocks;b++)if(tx_is_free(t,b)){
+        uint8_t *p;int rc=tx_get(t,b,&p);if(rc)return rc;
+        zero(p,v->block);t->free[b/8]&=(uint8_t)~(1u<<(b%8));*out=b;return IFS_FS_OK;
+    }
+    return IFS_FS_NO_SPACE;
+}
+static int tx_pointer(Tx *t,uint8_t *raw,uint64_t logical,int create,uint32_t *out)
+{
+    Volume *v=t->v;uint32_t fan=v->block/4;unsigned depth=0,idx;
+    uint64_t span=1;
+    if(logical<10)idx=(unsigned)logical;
+    else{
+        logical-=10;
+        for(depth=1;depth<=3;depth++){span*=fan;if(logical<span)break;logical-=span;}
+        if(depth>3)return IFS_FS_NO_SPACE;
+        idx=9+depth;
+    }
+    uint8_t *field=raw+12+3*idx;uint32_t b=u24(field,v->be);
+    if(!b&&create){int rc=tx_allocate(t,&b);if(rc)return rc;p24(field,b,v->be);}
+    for(unsigned i=0;b&&i<depth;i++){
+        if(b<v->first||b>=v->blocks||tx_is_free(t,b))return IFS_FS_CORRUPT;
+        uint8_t *p;int rc=tx_get(t,b,&p);if(rc)return rc;
+        span/=fan;unsigned j=(unsigned)(logical/span);logical%=span;
+        field=p+4*j;b=u32(field,v->be);
+        if(!b&&create){rc=tx_allocate(t,&b);if(rc)return rc;p32(field,b,v->be);}
+    }
+    if(b&&(b<v->first||b>=v->blocks||tx_is_free(t,b)))return IFS_FS_CORRUPT;
+    *out=b;return IFS_FS_OK;
+}
+static int tx_put(Tx *t,uint8_t *raw,uint64_t at,const void *src,uint32_t n)
+{
+    Volume *v=t->v;const uint8_t *p=src;
+    while(n){
+        uint32_t b,skip=(uint32_t)(at%v->block),chunk=v->block-skip;
+        if(chunk>n)chunk=n;
+        int rc=tx_pointer(t,raw,at/v->block,1,&b);if(rc)return rc;
+        uint8_t *block;rc=tx_get(t,b,&block);if(rc)return rc;
+        copy(block+skip,p,chunk);at+=chunk;p+=chunk;n-=chunk;
+    }
+    return IFS_FS_OK;
+}
+static int tx_prune(Tx *t,uint32_t *b,unsigned depth,uint64_t keep)
+{
+    if(!*b)return IFS_FS_OK;
+    Volume *v=t->v;
+    if(*b<v->first||*b>=v->blocks||tx_is_free(t,*b))return IFS_FS_CORRUPT;
+    if(depth){
+        uint64_t span=1;uint32_t fan=v->block/4;
+        for(unsigned i=1;i<depth;i++)span*=fan;
+        if(keep>=span*fan)return IFS_FS_OK;
+        uint8_t *p;int rc=tx_get(t,*b,&p);if(rc)return rc;
+        unsigned nonempty=0;
+        for(unsigned i=0;i<fan;i++){
+            uint32_t child=u32(p+4*i,v->be);uint64_t offset=(uint64_t)i*span;
+            uint64_t n=keep>offset?keep-offset:0;
+            if(n>span)n=span;
+            rc=tx_prune(t,&child,depth-1,n);if(rc)return rc;
+            p32(p+4*i,child,v->be);nonempty|=child!=0;
+        }
+        if(nonempty)return IFS_FS_OK;
+    }else if(keep)return IFS_FS_OK;
+    t->free[*b/8]|=(uint8_t)(1u<<(*b%8));*b=0;return IFS_FS_OK;
+}
+static int tx_resize(Tx *t,uint8_t *raw,uint64_t size)
+{
+    Volume *v=t->v;
+    if(size>UINT32_MAX)return IFS_FS_NO_SPACE;
+    uint64_t old=u32(raw+8,v->be),keep=(size+v->block-1)/v->block;
+    Tree geom={.bytes=size};if(!tree_valid(v,&geom))return IFS_FS_NO_SPACE;
+    if(size<old){
+        uint64_t span=1,fan=v->block/4;
+        for(unsigned i=0;i<13;i++){
+            unsigned depth=i<10?0:i-9;if(depth)span*=fan;
+            uint64_t n=keep<span?keep:span;uint32_t b=u24(raw+12+3*i,v->be);
+            int rc=tx_prune(t,&b,depth,n);if(rc)return rc;
+            p24(raw+12+3*i,b,v->be);keep-=n;
+        }
+    }
+    uint64_t boundary=size<old?size:old;
+    if(boundary%v->block&&old!=size){
+        uint32_t b;int rc=tx_pointer(t,raw,boundary/v->block,0,&b);if(rc)return rc;
+        if(b){uint8_t *p;rc=tx_get(t,b,&p);if(rc)return rc;zero(p+boundary%v->block,v->block-boundary%v->block);}
+    }
+    p32(raw+8,(uint32_t)size,v->be);return IFS_FS_OK;
+}
+static int tx_commit(Tx *t)
+{
+    Volume *v=t->v;
+    /* Rebuild the inode cache from the proposed inode table, not from a
+     * stale s_ninode count. Staging reads remain non-destructive. */
+    uint32_t total=0,n=0;unsigned off=v->r4?216:210;
+    zero(t->sb+off,200);
+    for(uint32_t id=3;id<=v->inodes;id++){
+        uint8_t *raw;int rc=tx_raw_inode(t,id,&raw);if(rc)return rc;
+        if(!u16(raw,v->be)&&!u16(raw+2,v->be)){total++;if(n<100)p16(t->sb+off+2*n++,id,v->be);}
+    }
+    p16(t->sb+(v->r4?212:208),n,v->be);p16(t->sb+(v->r4?436:430),total,v->be);
+    uint8_t dirty[512];int rc=rd(v,512,dirty,512);if(rc)return rc;
+    p32(dirty+500,0,v->be);v->stale=1;
+    rc=wr(v,512,dirty,512);if(!rc)rc=flush(v);if(rc)return rc;
+    for(Change *p=t->head;p;p=p->next){
+        if(p->b>=v->first&&tx_is_free(t,p->b))continue;
+        rc=wr(v,(uint64_t)p->b*v->block,p->bytes,v->block);if(rc)return rc;
+    }
+    uint8_t *old=v->free_map;v->free_map=t->free;t->free=old;
+    rc=build_free(v,t->sb);if(!rc)rc=flush(v);
+    if(!rc)rc=scan_ownership(v,1);
+    if(!rc)rc=wr(v,512,t->sb,512);
+    if(!rc)rc=flush(v);
+    if(!rc){v->stale=0;copy(v->label,t->sb+(v->r4?440:432),6);}
+    return rc;
+}
+static int mutate_data(void *handle,const char *path,uint64_t at,const void *src,uint32_t n,int trunc)
+{
+    Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
+    Entry e;int rc=resolve(v,path,&e);if(rc)return rc;
+    if(e.node.type!=IFS_FS_ENTRY_FILE)return IFS_FS_UNSUPPORTED;
+    if((n&&!src)||at>UINT32_MAX||n>UINT32_MAX-at)return IFS_FS_INVALID;
+    if(!trunc&&!n)return IFS_FS_OK;
+    Tx t;rc=tx_begin(v,&t);if(rc){tx_end(&t);return rc;}
+    uint8_t *raw;rc=tx_raw_inode(&t,e.node.id,&raw);
+    uint64_t size=trunc?at:(at+n>e.node.tree.bytes?at+n:e.node.tree.bytes);
+    if(!rc)rc=tx_resize(&t,raw,size);
+    if(!rc&&!trunc)rc=tx_put(&t,raw,at,src,n);
+    if(!rc)rc=tx_commit(&t);
+    tx_end(&t);return rc;
+}
+static int parent_path(Volume *v,const char *path,Entry *parent,const char **name,uint32_t *len)
+{
+    if(!path||*path!='/')return IFS_FS_INVALID;
+    const char *base=path;for(const char *p=path;*p;p++)if(*p=='/')base=p+1;
+    unsigned n=0;while(base[n]){if(n==MAX_NAME||base[n]=='\\')return IFS_FS_INVALID;n++;}
+    if(!n||(n==1&&base[0]=='.')||(n==2&&same(base,"..",2)))return IFS_FS_INVALID;
+    size_t prefix=(size_t)(base-path);char *p=v->host.allocate(v->host.context,prefix+1);
+    if(!p)return IFS_FS_NO_MEMORY;
+    copy(p,path,prefix);p[prefix==1?1:prefix-1]=0;
+    int rc=resolve(v,p,parent);v->host.release(v->host.context,p);
+    if(rc)return rc;
+    if(parent->node.type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_INVALID;
+    *name=base;*len=n;return IFS_FS_OK;
+}
+static int dir_slot(Volume *v,Node *dir,const char *name,uint32_t len,uint64_t *at,uint32_t *id)
+{
+    *id=0;*at=dir->tree.bytes;uint64_t free_at=*at;
+    for(uint64_t pos=0;pos<dir->tree.bytes;pos+=DIRENT){
+        uint8_t p[DIRENT];int rc=tree_read(v,&dir->tree,pos,p,DIRENT);if(rc)return rc;
+        uint32_t childid=u16(p,v->be);if(!childid){if(free_at==dir->tree.bytes)free_at=pos;continue;}
+        unsigned n=0;while(n<MAX_NAME&&p[2+n])n++;
+        if(n==len&&same(p+2,name,n)){if(*id)return IFS_FS_CORRUPT;*id=childid;*at=pos;}
+    }
+    if(!*id)*at=free_at;
+    return IFS_FS_OK;
+}
+static int tx_dent(Tx *t,uint8_t *dir,uint64_t at,uint32_t id,const char *name,uint32_t n)
+{
+    uint8_t raw[DIRENT];zero(raw,sizeof(raw));p16(raw,id,t->v->be);if(n)copy(raw+2,name,n);
+    uint64_t size=u32(dir+8,t->v->be);int rc=IFS_FS_OK;
+    if(at+DIRENT>size)rc=tx_resize(t,dir,at+DIRENT);
+    return rc?rc:tx_put(t,dir,at,raw,DIRENT);
+}
+static int tx_new_inode(Tx *t,uint32_t *id,uint8_t **raw)
+{
+    for(uint32_t i=3;i<=t->v->inodes;i++){
+        int rc=tx_raw_inode(t,i,raw);if(rc)return rc;
+        if(!u16(*raw,t->v->be)&&!u16(*raw+2,t->v->be)){*id=i;zero(*raw,INODE);return IFS_FS_OK;}
+    }
+    return IFS_FS_NO_SPACE;
+}
+static int create_impl(void *handle,const char *path,uint32_t type)
+{
+    Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
+    if(type!=IFS_FS_ENTRY_FILE&&type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_UNSUPPORTED;
+    Entry parent;const char *name;uint32_t len,id;uint64_t at;
+    int rc=parent_path(v,path,&parent,&name,&len);if(rc)return rc;
+    rc=dir_slot(v,&parent.node,name,len,&at,&id);if(rc)return rc;if(id)return IFS_FS_EXISTS;
+    Tx t;rc=tx_begin(v,&t);if(rc){tx_end(&t);return rc;}
+    uint8_t *raw,*dir;
+    rc=tx_raw_inode(&t,parent.node.id,&dir);
+    if(!rc)rc=tx_new_inode(&t,&id,&raw);
+    if(!rc){
+        int directory=type==IFS_FS_ENTRY_DIRECTORY;
+        p16(raw,directory?0040755u:0100644u,v->be);p16(raw+2,directory?2:1,v->be);
+        p16(raw+4,parent.node.uid,v->be);p16(raw+6,parent.node.gid,v->be);
+        if(directory){
+            uint32_t links=u16(dir+2,v->be);if(links==65535)rc=IFS_FS_NO_SPACE;
+            else{p16(dir+2,links+1,v->be);rc=tx_dent(&t,raw,0,id,".",1);}
+            if(!rc)rc=tx_dent(&t,raw,DIRENT,parent.node.id,"..",2);
+        }
+        if(!rc)rc=tx_dent(&t,dir,at,id,name,len);
+        if(!rc)rc=tx_commit(&t);
+    }
+    tx_end(&t);return rc;
+}
+static int remove_impl(void *handle,const char *path)
+{
+    Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
+    Entry parent,e;const char *name;uint32_t len,id;uint64_t at;
+    int rc=parent_path(v,path,&parent,&name,&len);if(rc)return rc;
+    rc=dir_slot(v,&parent.node,name,len,&at,&id);if(rc)return rc;if(!id)return IFS_FS_NOT_FOUND;
+    rc=inode(v,id,&e.node);if(rc)return rc;
+    int directory=e.node.type==IFS_FS_ENTRY_DIRECTORY;
+    if(directory){
+        rc=child(v,&e.node,NULL,0,0,&e);
+        if(rc!=IFS_FS_END)return rc==IFS_FS_OK?IFS_FS_ACCESS:rc;
+    }
+    Tx t;rc=tx_begin(v,&t);if(rc){tx_end(&t);return rc;}
+    uint8_t *raw,*dir;rc=tx_raw_inode(&t,id,&raw);if(!rc)rc=tx_raw_inode(&t,parent.node.id,&dir);
+    if(!rc){
+        uint32_t links=u16(raw+2,v->be);
+        if(!links||(directory&&links!=2))rc=IFS_FS_CORRUPT;
+        else if(directory||links==1){
+            rc=tx_resize(&t,raw,0);if(!rc)zero(raw,INODE);
+            if(!rc&&directory){uint32_t n=u16(dir+2,v->be);if(n<3)rc=IFS_FS_CORRUPT;else p16(dir+2,n-1,v->be);}
+        }else p16(raw+2,links-1,v->be);
+        if(!rc)rc=tx_dent(&t,dir,at,0,NULL,0);
+        if(!rc)rc=tx_commit(&t);
+    }
+    tx_end(&t);return rc;
+}
+static int rename_impl(void *handle,const char *oldpath,const char *newpath)
+{
+    Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
+    Entry src,dst;const char *old,*name;uint32_t olen,len,id,other;uint64_t a,b;
+    int rc=parent_path(v,oldpath,&src,&old,&olen);if(rc)return rc;
+    rc=parent_path(v,newpath,&dst,&name,&len);if(rc)return rc;
+    rc=dir_slot(v,&src.node,old,olen,&a,&id);if(rc)return rc;if(!id)return IFS_FS_NOT_FOUND;
+    rc=dir_slot(v,&dst.node,name,len,&b,&other);if(rc)return rc;
+    if(other)return other==id?IFS_FS_OK:IFS_FS_EXISTS;
+    Node node;rc=inode(v,id,&node);if(rc)return rc;
+    if(node.type==IFS_FS_ENTRY_DIRECTORY&&src.node.id!=dst.node.id){
+        /* Follow actual parent entries; a cycle must not be introduced. */
+        uint32_t current=dst.node.id;
+        for(unsigned depth=0;;depth++){
+            if(current==id)return IFS_FS_INVALID;
+            if(current==2)break;
+            if(depth>=v->inodes)return IFS_FS_CORRUPT;
+            Node p;uint8_t raw[DIRENT];rc=inode(v,current,&p);if(rc)return rc;
+            rc=tree_read(v,&p.tree,DIRENT,raw,DIRENT);if(rc)return rc;
+            if(!same(raw+2,"..\0",3))return IFS_FS_CORRUPT;
+            current=u16(raw,v->be);
+        }
+    }
+    Tx t;rc=tx_begin(v,&t);if(rc){tx_end(&t);return rc;}
+    uint8_t *s,*d;rc=tx_raw_inode(&t,src.node.id,&s);if(!rc)rc=tx_raw_inode(&t,dst.node.id,&d);
+    if(!rc&&src.node.id==dst.node.id)rc=tx_dent(&t,s,a,id,name,len);
+    else if(!rc){
+        rc=tx_dent(&t,d,b,id,name,len);if(!rc)rc=tx_dent(&t,s,a,0,NULL,0);
+        if(!rc&&node.type==IFS_FS_ENTRY_DIRECTORY){
+            uint32_t sl=u16(s+2,v->be),dl=u16(d+2,v->be);uint8_t *raw;
+            if(sl<3||dl==65535)rc=IFS_FS_CORRUPT;
+            else{p16(s+2,sl-1,v->be);p16(d+2,dl+1,v->be);rc=tx_raw_inode(&t,id,&raw);}
+            if(!rc)rc=tx_dent(&t,raw,DIRENT,dst.node.id,"..",2);
+        }
+    }
+    if(!rc)rc=tx_commit(&t);
+    tx_end(&t);return rc;
+}
 static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *label,uint32_t flags)
 {
     if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
@@ -506,10 +812,23 @@ WRAP(allocation,(void *p,uint64_t at,IfsFsAllocationRangeV2 *o,uint32_t c,uint32
 WRAP(map,(void *p,const char *s,uint64_t f,IfsFsExtentV2 *o,uint32_t c,uint32_t *n),map_impl(p,s,f,o,c,n))
 #ifndef IFS_BOOT_FIRMWARE
 WRAP(format,(const IfsFsHostRuntimeV2 *h,uint32_t v,const char *l,uint32_t f),format_impl(h,v,l,f))
+WRAP(write_path,(void *p,const char *s,uint64_t a,const void *b,uint32_t n),mutate_data(p,s,a,b,n,0))
+WRAP(truncate_path,(void *p,const char *s,uint64_t a),mutate_data(p,s,a,NULL,0,1))
+WRAP(create_path,(void *p,const char *s,uint32_t t),create_impl(p,s,t))
+WRAP(remove_path,(void *p,const char *s),remove_impl(p,s))
+WRAP(rename_path,(void *p,const char *s,const char *d),rename_impl(p,s,d))
 #endif
 static const IfsFsCoreOpsV2 core={
- .header={2,sizeof(core),IFS_FS_GROUP_CORE,0,IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|IFS_FS_CORE_STAT|IFS_FS_CORE_LIST|IFS_FS_CORE_READ},
- .probe=probe,.mount=mount,.unmount=unmount,.stat=stat_path,.directory_entry=list_path,.read=read_path};
+ .header={2,sizeof(core),IFS_FS_GROUP_CORE,0,IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|IFS_FS_CORE_STAT|IFS_FS_CORE_LIST|IFS_FS_CORE_READ
+#ifndef IFS_BOOT_FIRMWARE
+ |IFS_FS_CORE_WRITE|IFS_FS_CORE_CREATE|IFS_FS_CORE_REMOVE|IFS_FS_CORE_RENAME|IFS_FS_CORE_TRUNCATE
+#endif
+ },
+ .probe=probe,.mount=mount,.unmount=unmount,.stat=stat_path,.directory_entry=list_path,.read=read_path
+#ifndef IFS_BOOT_FIRMWARE
+ ,.write=write_path,.truncate=truncate_path,.create=create_path,.remove=remove_path,.rename=rename_path
+#endif
+ };
 static const IfsFsVolumeOpsV2 volume={.header={2,sizeof(volume),IFS_FS_GROUP_VOLUME,0,IFS_FS_VOLUME_QUERY|IFS_FS_VOLUME_LABEL_GET|IFS_FS_VOLUME_CHECK
 #ifndef IFS_BOOT_FIRMWARE
  |IFS_FS_VOLUME_FORMAT
