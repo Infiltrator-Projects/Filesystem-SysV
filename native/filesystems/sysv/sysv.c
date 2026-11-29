@@ -987,15 +987,12 @@ static int sync_impl(void *handle)
     return (v->host.capabilities&IFS_FS_HOST_READ_ONLY)?IFS_FS_OK:flush(v);
 }
 typedef struct {uint32_t logical,old;} RelocBlock;
-typedef struct {uint64_t revision;uint32_t id,size,blocks,start;unsigned done;RelocBlock entries[];} Plan;
-static int plan_impl(void *handle,const char *path,uint32_t policy,void **out)
+typedef struct {unsigned kind;uint64_t revision;uint32_t id,size,blocks,start;unsigned done;RelocBlock entries[];} Plan;
+static int plan_node(Volume *v,Node node,void **out,const uint8_t *free_map)
 {
-    if(!out)return IFS_FS_INVALID;
-    *out=NULL;Volume *v=mounted(handle);if(!v||policy)return IFS_FS_INVALID;
-    if(v->plan)return IFS_FS_BUSY;
-    Entry e;int rc=resolve(v,path,&e);if(rc)return rc;
-    if(e.node.type!=IFS_FS_ENTRY_FILE)return IFS_FS_UNSUPPORTED;
-    rc=scan_ownership(v,1);if(rc)return rc;
+    *out=NULL;int rc;
+    if(node.type!=IFS_FS_ENTRY_FILE)return IFS_FS_UNSUPPORTED;
+    Entry e={.node=node};
     uint64_t logical=(e.node.tree.bytes+v->block-1)/v->block;
     uint32_t count=0,start=0;unsigned fragmented=0;
     for(uint64_t i=0;i<logical;){
@@ -1006,7 +1003,7 @@ static int plan_impl(void *handle,const char *path,uint32_t policy,void **out)
     if(fragmented){
         start=0;uint32_t run=0;
         for(uint32_t b=v->first;b<v->blocks;b++){
-            if(!free_zone(v,b))run=0;else if(++run==count){start=b+1-run;break;}
+            if(!(free_map[b/8]&(1u<<(b%8))))run=0;else if(++run==count){start=b+1-run;break;}
         }
         if(!start)return IFS_FS_NO_SPACE;
     }
@@ -1057,7 +1054,7 @@ static int tx_reloc_pointer(Tx *t,uint8_t *raw,uint64_t logical,uint32_t target)
     }
     return IFS_FS_CORRUPT;
 }
-static int execute_impl(void *handle,void *plan,uint64_t *moved)
+static int execute_one_impl(void *handle,void *plan,uint64_t *moved)
 {
     if(!moved)return IFS_FS_INVALID;
     *moved=0;Volume *v=mounted(handle);
@@ -1088,7 +1085,7 @@ static int execute_impl(void *handle,void *plan,uint64_t *moved)
     if(!rc){p->revision=v->revision;p->done=1;*moved=total;}
     tx_end(&t);return rc;
 }
-static int verify_impl(void *handle,void *plan)
+static int verify_one_impl(void *handle,void *plan)
 {
     Volume *v=mounted(handle);if(!v||!plan||v->plan!=plan)return IFS_FS_INVALID;
     Plan *p=plan;if(!p->done||p->revision!=v->revision)return IFS_FS_BUSY;
@@ -1109,11 +1106,88 @@ static int verify_impl(void *handle,void *plan)
     }
     return rank==p->blocks?IFS_FS_OK:IFS_FS_CORRUPT;
 }
+typedef struct {unsigned kind,count,done;uint64_t revision;Plan *files[];} VolumePlan;
+static void free_volume_plan(Volume *v,VolumePlan *p)
+{
+    for(unsigned i=0;i<p->count;i++)v->host.release(v->host.context,p->files[i]);
+    v->host.release(v->host.context,p);
+}
+static int plan_impl(void *handle,const char *path,uint32_t policy,void **out)
+{
+    if(!out)return IFS_FS_INVALID;
+    *out=NULL;Volume *v=mounted(handle);if(!v||!path||policy)return IFS_FS_INVALID;
+    if(v->plan)return IFS_FS_BUSY;
+    int rc=scan_ownership(v,1);if(rc)return rc;
+    if(path[0]!='/'||path[1]){
+        Entry e;rc=resolve(v,path,&e);if(rc)return rc;
+        return plan_node(v,e.node,out,v->free_map);
+    }
+    rc=check_namespace(v);if(rc)return rc;
+    if(v->recovery)return IFS_FS_BUSY;
+    VolumePlan *p=v->host.allocate(v->host.context,sizeof(*p)+(size_t)v->inodes*sizeof(Plan*));
+    size_t bytes=(v->blocks+7u)/8;
+    uint8_t *free_map=v->host.allocate(v->host.context,bytes);
+    if(!p||!free_map){
+        if(p)v->host.release(v->host.context,p);
+        if(free_map)v->host.release(v->host.context,free_map);
+        return IFS_FS_NO_MEMORY;
+    }
+    zero(p,sizeof(*p));p->kind=1;p->revision=v->revision;copy(free_map,v->free_map,bytes);
+    /* Enumerate unique inodes, not paths; hardlinked data is relocated once. */
+    for(uint32_t id=3;id<=v->inodes;id++){
+        if(cancel(v)){rc=IFS_FS_BUSY;break;}
+        uint8_t raw[INODE];rc=rd(v,inode_at(v,id),raw,INODE);if(rc)break;
+        if((u16(raw,v->be)&0170000u)!=0100000u)continue;
+        Node node;rc=inode(v,id,&node);if(rc)break;
+        void *one=NULL;rc=plan_node(v,node,&one,free_map);if(rc)break;
+        Plan *file=one;v->plan=NULL;
+        if(file->done){v->host.release(v->host.context,file);continue;}
+        p->files[p->count++]=file;
+        for(uint32_t k=0;k<file->blocks;k++){
+            uint32_t b=file->entries[k].old;free_map[b/8]|=(uint8_t)(1u<<(b%8));
+            b=file->start+k;free_map[b/8]&=(uint8_t)~(1u<<(b%8));
+        }
+    }
+    v->host.release(v->host.context,free_map);
+    if(rc){free_volume_plan(v,p);return rc;}
+    v->plan=p;*out=p;return IFS_FS_OK;
+}
+static int execute_impl(void *handle,void *plan,uint64_t *moved)
+{
+    if(!moved)return IFS_FS_INVALID;
+    *moved=0;Volume *v=mounted(handle);if(!v||!plan||v->plan!=plan)return IFS_FS_INVALID;
+    if(!*(const unsigned*)plan)return execute_one_impl(handle,plan,moved);
+    VolumePlan *p=plan;if(p->revision!=v->revision)return IFS_FS_BUSY;
+    if(v->host.capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
+    while(p->done<p->count){
+        Plan *one=p->files[p->done];one->revision=v->revision;v->plan=one;
+        uint64_t n=0;int rc=execute_one_impl(handle,one,&n);
+        if(!rc)rc=verify_one_impl(handle,one);
+        v->plan=p;p->revision=v->revision;*moved+=n;
+        if(rc)return rc;
+        p->done++;
+    }
+    return IFS_FS_OK;
+}
+static int verify_impl(void *handle,void *plan)
+{
+    Volume *v=mounted(handle);if(!v||!plan||v->plan!=plan)return IFS_FS_INVALID;
+    if(!*(const unsigned*)plan)return verify_one_impl(handle,plan);
+    VolumePlan *p=plan;if(p->revision!=v->revision||p->done!=p->count)return IFS_FS_BUSY;
+    for(unsigned i=0;i<p->count;i++){
+        Plan *one=p->files[i];one->revision=v->revision;v->plan=one;
+        int rc=verify_one_impl(handle,one);v->plan=p;if(rc)return rc;
+    }
+    return check_namespace(v);
+}
 static void release_plan(void *handle,void *plan)
 {
     if(!enter())return;
     for(unsigned i=0;i<SLOTS;i++)if(slots[i].token==(uintptr_t)handle&&plan&&slots[i].plan==plan){
-        slots[i].plan=NULL;slots[i].host.release(slots[i].host.context,plan);break;
+        slots[i].plan=NULL;
+        if(*(const unsigned*)plan)free_volume_plan(&slots[i],plan);
+        else slots[i].host.release(slots[i].host.context,plan);
+        break;
     }
     leave(IFS_FS_OK);
 }
