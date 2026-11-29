@@ -17,7 +17,7 @@
 #define NFILE 4u
 #define LIMIT 4096u
 #define OK(expr) do {int rc_;do {rc_=(expr);if(rc_==IFS_FS_BUSY)sched_yield();}while(rc_==IFS_FS_BUSY);if(rc_!=IFS_FS_OK){fprintf(stderr,"%s:%d: %s -> %d\n",__FILE__,__LINE__,#expr,rc_);abort();}}while(0)
-typedef struct {uint8_t *image;uint32_t sector,reads,writes,live;const char *option;} Media;
+typedef struct {uint8_t *image;uint32_t sector,reads,writes,live,events,fail;const char *option;} Media;
 static const IfsFsCoreOpsV2 *core;
 static const IfsFsVolumeOpsV2 *vol;
 static const IfsFsMetadataOpsV2 *meta;
@@ -29,9 +29,9 @@ static int rd(void *p,uint64_t off,void *out,uint32_t n){
 }
 static int wr(void *p,uint64_t off,const void *in,uint32_t n){
     Media *m=p;assert(n&&n<=4096&&!(off%m->sector)&&!(n%m->sector)&&off<=SIZE&&n<=SIZE-off);
-    m->writes++;memcpy(m->image+off,in,n);return 0;
+    m->writes++;if(++m->events==m->fail)return -1;memcpy(m->image+off,in,n);return 0;
 }
-static int flush(void *p){(void)p;return 0;}
+static int flush(void *p){Media *m=p;return ++m->events==m->fail?-1:0;}
 static void *allocate(void *p,size_t n){Media *m=p;void *a=malloc(n);if(a)m->live++;return a;}
 static void release(void *p,void *a){Media *m=p;assert(a&&m->live);m->live--;free(a);}
 static Media medium(unsigned sector,unsigned variant){
@@ -164,6 +164,60 @@ static void metrics(int strict){
     free(old);finish(&m,v);
     printf("METRIC: last-name lookup %u reads; unchanged-allocation overwrite %u reads %u writes\n",reads,mutation_reads,mutation_writes);
 }
+
+static void maintenance(void){
+    Media m=medium(512,3);IfsFsHostRuntimeV2 h=host(&m,0);
+    OK(vol->format(&h,3,"NATIVE",0));void *v=mount(&h);
+    uint8_t data[3*BLOCK],part[BLOCK];fill(data,sizeof data,136);fill(part,sizeof part,57);
+    OK(core->create(v,"/move",IFS_FS_ENTRY_FILE));OK(core->write(v,"/move",0,data,BLOCK));
+    OK(core->create(v,"/blocker",IFS_FS_ENTRY_FILE));OK(core->write(v,"/blocker",0,part,BLOCK));
+    OK(core->write(v,"/move",BLOCK,data+BLOCK,2*BLOCK));
+    OK(meta->hardlink(v,"/move","/alias"));OK(meta->symlink(v,"/link","/alias"));
+    char target[32];uint32_t n=0;OK(meta->readlink(v,"/link",target,sizeof target,&n));assert(n==6&&!strcmp(target,"/alias"));
+    void *plan=NULL;OK(defrag->plan(v,"/move",0,&plan));assert(plan);
+    uint64_t moved=0;OK(defrag->execute(v,plan,&moved));OK(defrag->verify(v,plan));defrag->release_plan(v,plan);
+    payload(v,"/move",data,sizeof data);payload(v,"/alias",data,sizeof data);payload(v,"/blocker",part,sizeof part);
+    uint64_t errors=0;OK(vol->scrub(v,0,&errors));assert(!errors);native_oracle(&m,v);
+    OK(core->unmount(v));v=mount(&h);payload(v,"/alias",data,sizeof data);check(v);
+    OK(core->unmount(v));assert(!m.live);
+    /* Deliberately invalid native R4 free stack count. Recovery must
+     * reconstruct the allocator, even though the in-memory census agrees. */
+    m.image[512+8]=51;m.image[512+9]=0;
+    uint32_t variant=0;assert(core->probe(&h,&variant)==IFS_FS_CORRUPT);
+    v=mount(&h);assert(vol->check(v,0,&errors)==IFS_FS_CORRUPT);
+    uint64_t repairs=0;m.fail=m.events+2;
+    assert(vol->repair(v,0,&repairs)!=IFS_FS_OK);m.fail=0;
+    OK(core->unmount(v));v=mount(&h);OK(vol->repair(v,0,&repairs));assert(repairs);
+    native_oracle(&m,v);payload(v,"/alias",data,sizeof data);check(v);finish(&m,v);
+    puts("PASS: native relocation, link identity, scrub, interrupted allocator repair and preserved data");
+}
+static void firmware_reader(void){
+    /* Format-free reader qualification uses a byte-authored R4 image.
+     * Superblock, inode table, root entries, stack and payload are all
+     * provided independently of the production formatter. */
+    Media m=medium(512,3);IfsFsHostRuntimeV2 h=host(&m,1);
+    uint8_t *s=m.image+512;
+    s[0]=3;s[4]=128;s[8]=1;s[12]=5;s[420]=1;s[432]=123;
+    /* The native stack starts with a zero sentinel and chains to
+     * the next free block. Build the historical stack in reverse. */
+    unsigned stack[50]={0},count=1;
+    for(unsigned b=127;b>=5;b--){
+        if(count==50){uint8_t *p=m.image+b*BLOCK;p[0]=(uint8_t)count;for(unsigned j=0;j<count;j++)p[4+4*j]=(uint8_t)stack[j];count=0;}
+        stack[count++]=b;
+    }
+    s[8]=(uint8_t)count;memset(s+12,0,200);for(unsigned j=0;j<count;j++)s[12+4*j]=(uint8_t)stack[j];
+    s[436]=13;s[500]=0x37;s[501]=0x9d;s[502]=0x26;s[503]=0x7c;
+    s[504]=0x20;s[505]=0x7e;s[506]=0x18;s[507]=0xfd;s[508]=2;
+    uint8_t *inode=m.image+2*BLOCK;
+    inode[1]=0x80;inode[2]=1;
+    uint8_t *root=inode+64;root[0]=0xed;root[1]=0x41;root[2]=2;root[8]=48;root[12]=3;
+    uint8_t *file=root+64;file[0]=0xa4;file[1]=0x81;file[2]=1;file[8]=7;file[12]=4;
+    uint8_t *dir=m.image+3*BLOCK;dir[0]=2;dir[2]='.';dir[16]=2;dir[18]='.';dir[19]='.';dir[32]=3;memcpy(dir+34,"fixture",7);
+    memcpy(m.image+4*BLOCK,"NATIVE!",7);
+    void *v=mount(&h);payload(v,"/fixture",(const uint8_t*)"NATIVE!",7);check(v);
+    assert(!m.writes);finish(&m,v);puts("PASS: byte-authored R4 firmware reader and native free-stack census");
+}
+
 typedef struct {Media m;uint32_t seed;unsigned operations;} Worker;
 static void *worker(void *p){Worker *w=p;model(&w->m,w->operations,w->seed);return NULL;}
 int main(int argc,char **argv){
@@ -172,8 +226,9 @@ int main(int argc,char **argv){
     const IfsFsModuleApiV2 *a=entry();assert(ifs_fs_api_v2_valid(a,"sysv"));
     core=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_CORE);vol=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_VOLUME);
     meta=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_METADATA);alloc=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_ALLOCATION);
-    defrag=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_DEFRAG);assert(core&&vol&&meta&&alloc&&defrag&&core->write);
-    if(!strcmp(argv[2],"--check")){variants();sparse_tree();metrics(1);}
+    defrag=(const void*)ifs_fs_group_v2(a,IFS_FS_GROUP_DEFRAG);assert(core&&vol&&meta&&alloc&&defrag);
+    if(!strcmp(argv[2],"--firmware"))firmware_reader();
+    else if(!strcmp(argv[2],"--check")){assert(core->write);variants();sparse_tree();metrics(1);maintenance();}
     else if(!strcmp(argv[2],"--metrics"))metrics(0);
     else if(!strcmp(argv[2],"--stress")){
         for(unsigned i=0;i<4;i++){Media m=medium(i%2?4096:512,3);IfsFsHostRuntimeV2 h=host(&m,0);OK(vol->format(&h,3,NULL,0));model(&m,50000,0xa921f35u+17*i);}
