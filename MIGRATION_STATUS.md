@@ -9,3 +9,5 @@ Development source implements recovery of disconnected acyclic directory subtree
 Development selector 20 / probe 17 adds the distinct Tandy 68000 Xenix 3.x 512-byte big-endian layout, including its 50-entry allocator and clean-state byte. Native CI and independently archived Tandy media qualification are distinct requirements.
 
 Development selectors 21/22 add explicitly selected early Altos/TRS-Xenix V7-derived layouts. They preserve the native clean-state byte and use the shared engine. Original media qualification remains outstanding.
+
+ES51K development formatting supports six block-size/endian combinations (18, 23–27), with long-name mutation fixtures covering both host sector sizes. Bitmap allocation remains distinct.

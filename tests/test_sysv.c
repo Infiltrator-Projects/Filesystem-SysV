@@ -283,17 +283,17 @@ int main(int argc,char **argv)
         assert(!vol->check(v,0,&errors)&&!errors);
         assert(!core->unmount(v)&&!allocs);
     }
-    /* Native SCO ES51K names: chained 0xffff slots followed by the inode. */
-    if(hosted){
-        memset(disk,0,sizeof disk);sector=512;B=1024;
+    /* Native SCO ES51K names: all six endian/block combinations. */
+    if(hosted)for(unsigned format=18;format<=27;format=format==18?23:format+1)for(sector=512;sector<=4096;sector*=8){
+        memset(disk,0,sizeof disk);B=format==18||format==25?1024:format<=24?512:2048;
         IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
           .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
           .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
           .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
-        assert(vol->format(&h,18,"ES51K",0)==0);
-        uint32_t variant=0;assert(core->probe(&h,&variant)==0&&variant==10);
+        assert(vol->format(&h,format,"ES51K",0)==0);
+        uint32_t variant=0;assert(core->probe(&h,&variant)==0&&variant==10u+(format==24||format==25||format==27));
         void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
-        assert(core->mount(&h,&v,&i)==0&&v&&i.max_name_bytes==255);
+        assert(core->mount(&h,&v,&i)==0&&v&&i.max_name_bytes==255&&i.block_bytes==B);
         char path[257],other[257],name[256],buf[8];path[0]='/';other[0]='/';
         for(unsigned j=1;j<=255;j++)path[j]=(char)('a'+j%26);
         path[256]=0;memcpy(other,path,sizeof path);other[255]='Z';

@@ -1597,21 +1597,27 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
 {
     if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
     if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
-    if(variant<1||variant>22)return IFS_FS_UNSUPPORTED;
+    if(variant<1||variant>27)return IFS_FS_UNSUPPORTED;
     if(variant==19&&!pdp_s5_option(h))return IFS_FS_UNSUPPORTED;
-    if(variant>=21&&early_xenix_option(h)!=(int)(variant-21))return IFS_FS_UNSUPPORTED;
+    if(variant>=21&&variant<=22&&early_xenix_option(h)!=(int)(variant-21))return IFS_FS_UNSUPPORTED;
     /* Preserve existing 1..4 formatting selectors; 5..8 select 512-byte
      * blocks and 9..12 select 2048-byte blocks. Probe identity remains
      * the release/byte-order variant, with block size in volume info. */
-    unsigned flavor,order,extended=variant==18;
+    unsigned flavor,order,extended=variant==18||variant>=23;
     uint32_t block;
     if(variant<=12){block=variant<=4?1024u:variant<=8?512u:2048u;
         variant=(variant-1u)%4u+1u;flavor=variant>=3?SYSV_R4:SYSV_R2;order=(variant-1u)%2;}
     else if(variant<=15){block=512;flavor=variant==15?SYSV_COHERENT:SYSV_V7;order=variant==13?0:2;}
     else if(variant==19){block=512;flavor=SYSV_PDP_S5;order=2;}
     else if(variant==20){block=512;flavor=SYSV_XENIX_TANDY;order=1;}
-    else if(variant>=21){block=512;flavor=SYSV_XENIX_V7;order=variant-21;}
-    else if(extended){block=1024;flavor=SYSV_R4;order=0;}
+    else if(variant>=21&&variant<=22){block=512;flavor=SYSV_XENIX_V7;order=variant-21;}
+    else if(extended){
+        /* 18 preserves the released 1KiB little-endian selector. The
+         * remaining five ES51K geometries use the same native long
+         * directory slot representation and classic R4 free chain. */
+        block=variant==18||variant==25?1024:variant<=24?512:2048;
+        flavor=SYSV_R4;order=variant==24||variant==25||variant==27;
+    }
     else{block=1024;flavor=SYSV_XENIX;order=variant-16u;}
     
     if(h->volume_bytes%block||h->volume_bytes/block<32||h->volume_bytes/block>MAX_ZONES)return IFS_FS_INVALID;

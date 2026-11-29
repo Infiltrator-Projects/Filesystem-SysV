@@ -40,6 +40,14 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -I Libraries/include tests/vintage_media.c -ldl -o build/vintage_media
           build/vintage_media ./build/SYSV.so build/original-pdp.img pdp
           build/vintage_media ./build/SYSV.so build/original-xenix.img xenix
+      - name: Inspect independent SCO boot media for bitmap layout (test only)
+        continue-on-error: true
+        run: |
+          set -eu
+          curl -fLsS --retry 2 --max-time 45 'https://raw.githubusercontent.com/tachytelic/sco-openserver-proxmox/76b3d2029fe767bf9d435d980c5904c3cff214ef/download/osr507-virtio-btld-1.1.0.img' -o build/sco-btld.img
+          echo '65c3ae5f5f7465b0be598837bd9de2c35d3aa678a88bf7ae64cdbe87a66ca69e  build/sco-btld.img' | sha256sum -c -
+          cc -std=c11 -Wall -Wextra -Werror tests/sco_evidence.c -o build/sco_evidence
+          build/sco_evidence build/sco-btld.img
       - name: Independent original V7 image exchange (test only)
         run: |
           set -eu
