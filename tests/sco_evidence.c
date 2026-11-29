@@ -16,6 +16,43 @@ static void dump(const unsigned char *p,size_t n)
         if(i%32==31||i+1==n)puts("");
     }
 }
+static unsigned char owned[65536];
+static unsigned bad;
+static void walk(const unsigned char *p,uint32_t blocks,uint32_t block,uint32_t first,uint32_t z,unsigned depth)
+{
+    if(!z)return;
+    if(z<first||z>=blocks||owned[z]){bad++;return;}
+    owned[z]=1;
+    if(depth)for(unsigned i=0;i<block/4;i++)
+        walk(p,blocks,block,first,le32(p+(size_t)z*block+i*4),depth-1);
+}
+static void compare(const unsigned char *p,const unsigned char *sb,uint32_t blocks,uint32_t block)
+{
+    uint32_t first=le32(sb)&65535u, list=le32(sb+12), map=le32(sb+464),cl=le32(sb+452);
+    if(blocks>65536||first<3||first>=blocks||list>=blocks||map>=blocks||!cl)return;
+    for(uint32_t z=0;z<blocks;z++)owned[z]=z<first;
+    bad=0;
+    for(uint32_t id=1;id<=(first-2)*block/64;id++){
+        const unsigned char *ino=p+2*block+(id-1)*64;
+        unsigned mode=(ino[0]|ino[1]<<8)&0170000u;
+        if(mode!=0100000u&&mode!=0040000u&&mode!=0120000u)continue;
+        printf("inode %u mode=%o links=%u size=%u first=%u\n",id,mode,ino[2]|ino[3]<<8,le32(ino+8),le32(ino+12)&0xffffffu);
+        for(unsigned i=0;i<13;i++)walk(p,blocks,block,first,le32(ino+12+3*i)&0xffffffu,i<10?0:i-9);
+    }
+    owned[list]=owned[map]=1;
+    printf("bitmap comparison: duplicate/invalid claims=%u list=%u map=%u cluster=%u\n",bad,list,map,cl);
+    for(unsigned origin=0;origin<=first+2;origin++){
+        unsigned marked=0,conflicts=0,missing=0;
+        for(uint32_t z=first;z<blocks;z++){
+            uint32_t bit=z>=origin?z-origin:UINT32_MAX;
+            unsigned freebit=bit<block*8u&&((p[(size_t)map*block+bit/8]>>(bit%8))&1);
+            if(freebit)marked++;
+            if(freebit&&owned[z])conflicts++;
+            if(!freebit&&!owned[z])missing++;
+        }
+        printf("origin %u free=%u overlaps=%u unclassified=%u\n",origin,marked,conflicts,missing);
+    }
+}
 int main(int argc,char **argv)
 {
     if(argc!=2)return 1;
@@ -37,6 +74,7 @@ int main(int argc,char **argv)
         uint32_t blocks=le32(sb+4);
         if(!blocks||blocks>(bytes-base)/block)continue;
         found++;
+        compare(p+base,sb,blocks,block);
         printf("SCO candidate: base=%zu block=%u blocks=%u first=%u nfree=%u free=%u\n",base,block,blocks,le32(sb)&65535u,le32(sb+8)&65535u,le32(sb+432));
         dump(sb,512);
         /* SCO's published filsys header places the FFS cluster fields
