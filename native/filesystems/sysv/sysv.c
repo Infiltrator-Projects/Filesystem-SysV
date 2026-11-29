@@ -245,7 +245,9 @@ static int scan_ownership(Volume *v,unsigned strict)
         uint8_t raw[INODE];int rc=rd(v,(uint64_t)2*v->block+(uint64_t)(id-1)*INODE,raw,INODE);if(rc)return rc;
         uint32_t mode=u16(raw,v->be),links=u16(raw+2,v->be);
         if(!mode&&!links)continue;
-        if(!mode||!links)return IFS_FS_CORRUPT;
+        /* The original V7 mkfs creates inode 1 as IFREG with zero
+         * links: it is the reserved bad-block inode, not an orphan. */
+        if(!mode||(!links&&!(id==1&&(mode&0170000u)==0100000u)))return IFS_FS_CORRUPT;
         unsigned type=mode&0170000u;
         /* Device nodes store an encoded device number, not block
          * addresses. FIFO/socket inodes do not own file data. */
@@ -1477,7 +1479,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
         zero(data,v.block);
         if(b==2){
             /* Inode 1 is the reserved bad-block inode; root is inode 2. */
-            p16(data,0100000u,v.be);p16(data+2,1,v.be);
+            p16(data,0100000u,v.be);p16(data+2,v.flavor==SYSV_V7?0:1,v.be);
             uint8_t *root=data+INODE;p16(root,0040755u,v.be);p16(root+2,2,v.be);
             p32(root+8,2*DIRENT,v.be);p24(root+12,v.first,v.be);
         }
