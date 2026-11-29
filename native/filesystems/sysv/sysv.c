@@ -11,14 +11,28 @@
 #include <stddef.h>
 #include <stdatomic.h>
 enum { MAX_BLOCK=2048,INODE=64,DIRENT=16,MAX_NAME=14,SLOTS=8,
-       MAX_DIR_ENTRIES=262144,MAX_ZONES=0xffffff,FREE_CACHE=50 };
+       MAX_DIR_ENTRIES=262144,MAX_ZONES=0xffffff,FREE_CACHE=100 };
 #define MAGIC UINT32_C(0xfd187e20)
+#define XENIX_MAGIC UINT32_C(0x002b5544)
+enum {SYSV_R2,SYSV_R4,SYSV_XENIX,SYSV_COHERENT,SYSV_V7};
+typedef struct {unsigned fsize,nfree,free,ninode,inodes,time,tfree,tinode,label,cache,chunk,dirty,bytes;} Layout;
+/* Native offsets derived from the packed historical superblock layouts.
+ * R4 aligns the 32-bit fields to four bytes; the other formats use two.
+ * V7 counters are advisory, unlike the System V on-disk free totals. */
+static const Layout layouts[]={
+ {2,6,8,208,210,414,426,430,432,50,2,500,512},
+ {4,8,12,212,216,420,432,436,440,50,4,500,512},
+ {2,6,8,408,410,614,618,622,632,100,2,644,1024},
+ {2,6,8,264,266,470,474,478,484,64,2,468,512},
+ {2,6,8,208,210,414,418,422,428,50,2,412,512}
+};
 typedef struct {uint64_t bytes;uint32_t ptr[13];uint32_t type;} Tree;
 typedef struct {Tree tree;uint32_t id,mode,uid,gid,type;} Node;
 typedef struct {
     IfsFsHostRuntimeV2 host;
     uint32_t block,blocks,inodes,first,free_blocks,variant;
-    unsigned be,r4;
+    unsigned be,r4,flavor;
+    uint64_t super_at;
     uint8_t *free_map,*owned;
     unsigned stale,recovery;
     uint64_t revision;
@@ -36,10 +50,10 @@ static void copy(void *d,const void *s,size_t n){uint8_t *o=d;const uint8_t *p=s
 static void zero(void *d,size_t n){uint8_t *p=d;while(n--)*p++=0;}
 static int same(const void *a,const void *b,size_t n)
 {const uint8_t *p=a,*q=b;while(n--)if(*p++!=*q++)return 0;return 1;}
-static uint32_t u16(const uint8_t *p,unsigned be){return be?((uint32_t)p[0]<<8|p[1]):((uint32_t)p[1]<<8|p[0]);}
+static uint32_t u16(const uint8_t *p,unsigned be){return be==1?((uint32_t)p[0]<<8|p[1]):((uint32_t)p[1]<<8|p[0]);}
 static uint32_t u32(const uint8_t *p,unsigned be){return be?u16(p,be)<<16|u16(p+2,be):u16(p+2,be)<<16|u16(p,be);}
 static uint32_t u24(const uint8_t *p,unsigned be)
-{return be?((uint32_t)p[0]<<16|((uint32_t)p[1]<<8)|p[2]):((uint32_t)p[2]<<16|((uint32_t)p[1]<<8)|p[0]);}
+{return be==2?((uint32_t)p[0]<<16|((uint32_t)p[2]<<8)|p[1]):be==1?((uint32_t)p[0]<<16|((uint32_t)p[1]<<8)|p[2]):((uint32_t)p[2]<<16|((uint32_t)p[1]<<8)|p[0]);}
 static int rd(const Volume *v,uint64_t off,void *p,uint32_t n)
 {return ifs_fs_host_read_bytes_v2(&v->host,off,p,n);}
 static int cancel(const Volume *v){return v->host.cancelled&&v->host.cancelled(v->host.context);}
@@ -137,22 +151,25 @@ static int load_free(Volume *v,const uint8_t *sb)
     v->free_map=v->host.allocate(v->host.context,bytes);
     if(!v->free_map)return IFS_FS_NO_MEMORY;
     zero(v->free_map,bytes);
-    unsigned off=v->r4?12:8,count=u16(sb+(v->r4?8:6),v->be);
+    const Layout *l=&layouts[v->flavor];
+    unsigned off=l->free,count=u16(sb+l->nfree,v->be);
     const uint8_t *p=sb+off;uint8_t raw[MAX_BLOCK];uint32_t total=0;
     for(;;){
         if(cancel(v))return IFS_FS_BUSY;
-        if(count>FREE_CACHE)return IFS_FS_CORRUPT;
+        if(count>l->cache)return IFS_FS_CORRUPT;
         uint32_t next=0;
         while(count){
             uint32_t b=u32(p+4*(--count),v->be);
             if(!b){if(count)return IFS_FS_CORRUPT;next=0;break;}
-            if(!usable(v,b)||total>=v->free_blocks)return IFS_FS_CORRUPT;
+            if(!usable(v,b)||total>=v->blocks-v->first||
+               (v->flavor!=SYSV_V7&&total>=v->free_blocks))return IFS_FS_CORRUPT;
             v->free_map[b/8]|=(uint8_t)(1u<<(b%8));++total;next=b;
         }
         if(!next)break;
         int rc=rd(v,(uint64_t)next*v->block,raw,v->block);if(rc)return rc;
-        count=u16(raw,v->be);p=raw+(v->r4?4:2);
+        count=u16(raw,v->be);p=raw+l->chunk;
     }
+    if(v->flavor==SYSV_V7){v->free_blocks=total;return IFS_FS_OK;}
     return total==v->free_blocks?IFS_FS_OK:IFS_FS_CORRUPT;
 }
 /* Walk each nonzero direct and indirect pointer exactly once, even for
@@ -267,51 +284,103 @@ static int check_namespace(Volume *v)
 done:
     v->host.release(v->host.context,ns);return rc;
 }
+static int load_layout(Volume *v,const uint8_t *sb,int strict)
+{
+    const Layout *l=&layouts[v->flavor];
+    v->first=u16(sb,v->be);v->blocks=u32(sb+l->fsize,v->be);
+    v->free_blocks=u32(sb+l->tfree,v->be);
+    if(v->blocks>MAX_ZONES||v->first<=2||v->first>=v->blocks||
+       v->blocks>v->host.volume_bytes/v->block||
+       (!v->recovery&&v->flavor!=SYSV_V7&&v->free_blocks>v->blocks-v->first))
+        return IFS_FS_CORRUPT;
+    uint64_t inodes=(uint64_t)(v->first-2)*v->block/INODE;
+    if(inodes>65535||inodes<2||(!v->recovery&&
+       ((v->flavor!=SYSV_V7&&u16(sb+l->tinode,v->be)>inodes)||
+        u16(sb+l->ninode,v->be)>100)))return IFS_FS_CORRUPT;
+    v->inodes=(uint32_t)inodes;copy(v->label,sb+l->label,6);
+    int rc;
+    if(v->recovery){
+        size_t mapbytes=(v->blocks+7u)/8;
+        v->free_map=v->host.allocate(v->host.context,mapbytes);
+        if(!v->free_map)return IFS_FS_NO_MEMORY;
+        zero(v->free_map,mapbytes);
+        rc=scan_ownership(v,0);
+        if(!rc)rc=root_check(v);
+        if(!rc)rc=check_namespace(v);
+        if(!rc){
+            v->free_blocks=0;
+            for(uint32_t b=v->first;b<v->blocks;b++)if(!(v->owned[b/8]&(1u<<(b%8)))){
+                v->free_map[b/8]|=(uint8_t)(1u<<(b%8));v->free_blocks++;
+            }
+        }
+    }else{
+        rc=load_free(v,sb);if(!rc)rc=root_check(v);
+        if(!rc&&strict)rc=scan_ownership(v,1);
+        if(!rc&&strict)rc=check_namespace(v);
+    }
+    return rc;
+}
 static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
 {
     if(!ifs_fs_host_v2_valid(h))return IFS_FS_INVALID;
     Volume v={0};size_t n=h->structure_bytes;if(n>sizeof(v.host))n=sizeof(v.host);
     copy(&v.host,h,n);v.host.structure_bytes=(uint32_t)n;
     if(h->volume_bytes<1024)return IFS_FS_NOT_FOUND;
-    uint8_t sb[512];int rc=rd(&v,512,sb,sizeof sb);if(rc)return rc;
-    if(u32(sb+504,0)!=MAGIC){if(u32(sb+504,1)!=MAGIC)return IFS_FS_NOT_FOUND;v.be=1;}
-    uint32_t type=u32(sb+508,v.be),state=u32(sb+500,v.be);
-    if(type<1||type>3)return IFS_FS_UNSUPPORTED;
-    v.block=256u<<type;v.first=u16(sb,v.be);
-    /* Use actual clean-state invariants rather than a timestamp guess.
-     * Reject dirty or ambiguous images; this reader cannot replay them. */
-    int r2=state==UINT32_C(0xcb096f43),r4=state==UINT32_C(0x7c269d38)-u32(sb+420,v.be);
-    if(r2==r4){
-        /* Zero is our durable in-progress state. The canonical R2/R4
-         * time convention selects a layout only for explicit recovery;
-         * verify every inode and directory before trusting that choice. */
-        if(state!=0||r2)return IFS_FS_UNSUPPORTED;
-        v.recovery=1;r4=u32(sb+420,v.be)>=315532800u;
-    }
-    v.r4=(unsigned)r4;v.variant=(r4?3u:1u)+v.be;
-    v.blocks=u32(sb+(r4?4:2),v.be);v.free_blocks=u32(sb+(r4?432:426),v.be);
-    if(v.blocks>MAX_ZONES||v.first<=2||v.first>=v.blocks||
-       v.blocks>h->volume_bytes/v.block||(!v.recovery&&v.free_blocks>v.blocks-v.first))
-        return IFS_FS_CORRUPT;
-    uint64_t inodes=(uint64_t)(v.first-2)*v.block/INODE;
-    if(inodes>65535||inodes<2||(!v.recovery&&(u16(sb+(r4?436:430),v.be)>inodes||
-       u16(sb+(r4?212:208),v.be)>100)))return IFS_FS_CORRUPT;
-    v.inodes=(uint32_t)inodes;copy(v.label,sb+(r4?440:432),6);
-    if(v.recovery){
-        size_t mapbytes=(v.blocks+7u)/8;
-        v.free_map=v.host.allocate(v.host.context,mapbytes);
-        if(!v.free_map){dispose(&v);return IFS_FS_NO_MEMORY;}
-        zero(v.free_map,mapbytes);
-        rc=scan_ownership(&v,0);
-        if(!rc)rc=root_check(&v);
-        if(!rc)rc=check_namespace(&v);
-        if(!rc){
-            v.free_blocks=0;
-            for(uint32_t b=v.first;b<v.blocks;b++)if(!(v.owned[b/8]&(1u<<(b%8)))){
-                v.free_map[b/8]|=(uint8_t)(1u<<(b%8));v.free_blocks++;
-            }
+    uint8_t sb[1024];v.super_at=512;
+    int rc=rd(&v,512,sb,512);if(rc)return rc;
+    if(u32(sb+504,0)==MAGIC||u32(sb+504,1)==MAGIC){
+        v.be=u32(sb+504,0)==MAGIC?0:1;
+        uint32_t type=u32(sb+508,v.be),state=u32(sb+500,v.be);
+        if(type<1||type>3)return IFS_FS_UNSUPPORTED;
+        v.block=256u<<type;
+        int r2=state==UINT32_C(0xcb096f43),r4=state==UINT32_C(0x7c269d38)-u32(sb+420,v.be);
+        if(r2==r4){
+            if(state!=0||r2)return IFS_FS_UNSUPPORTED;
+            v.recovery=1;r4=u32(sb+420,v.be)>=315532800u;
         }
-    }else{rc=load_free(&v,sb);if(!rc)rc=root_check(&v);}
+        v.r4=(unsigned)r4;v.flavor=r4?SYSV_R4:SYSV_R2;
+        v.variant=(r4?3u:1u)+v.be;
+        rc=load_layout(&v,sb,0);
+    }else if((same(sb+484,"noname",6)||same(sb+484,"xxxxx ",6))&&
+             (same(sb+490,"nopack",6)||same(sb+490,"xxxxx\n",6))){
+        v.flavor=SYSV_COHERENT;v.be=2;v.block=512;v.variant=7;
+        v.recovery=sb[layouts[v.flavor].dirty]!=0;
+        rc=load_layout(&v,sb,1);
+    }else{
+        uint8_t xenix[1024];int found=0;
+        if(h->volume_bytes>=2048){
+            rc=rd(&v,1024,xenix,sizeof(xenix));if(rc)return rc;
+            found=u32(xenix+1016,0)==XENIX_MAGIC||u32(xenix+1016,1)==XENIX_MAGIC;
+        }
+        if(found){
+            v.be=u32(xenix+1016,0)==XENIX_MAGIC?0:1;
+            /* The 1KiB superblock at byte 1024 must not overlap the
+             * inode table. Only 1KiB blocks are unambiguous here. */
+            if(u32(xenix+1020,v.be)!=2)return IFS_FS_UNSUPPORTED;
+            v.flavor=SYSV_XENIX;v.super_at=1024;v.block=1024;v.variant=8+v.be;
+            v.recovery=xenix[644]!=0x46;
+            rc=load_layout(&v,xenix,1);
+        }else{
+            /* V7 lacks a signature. Require a unique complete native
+             * ownership and namespace graph in exactly one byte order.
+             * Never choose the first superficially plausible decoder. */
+            Volume winner={0};unsigned matches=0;
+            for(unsigned order=0;order<=2;order+=2){
+                Volume candidate=v;candidate.be=order;candidate.block=512;
+                candidate.flavor=SYSV_V7;candidate.variant=order?6:5;
+                candidate.recovery=sb[layouts[SYSV_V7].dirty]!=0;
+                if(candidate.recovery)continue; /* no reliable dirty identity */
+                int trial=load_layout(&candidate,sb,1);
+                if(!trial){matches++;if(matches==1)winner=candidate;else dispose(&candidate);}
+                else{dispose(&candidate);if(trial==IFS_FS_NO_MEMORY||trial==IFS_FS_IO_ERROR||trial==IFS_FS_BUSY){
+                    if(matches)dispose(&winner);
+                    return trial;
+                }}
+            }
+            if(matches!=1){if(matches)dispose(&winner);return matches?IFS_FS_UNSUPPORTED:IFS_FS_NOT_FOUND;}
+            *out=winner;return IFS_FS_OK;
+        }
+    }
     if(rc){dispose(&v);return rc;}
     *out=v;return IFS_FS_OK;
 }
@@ -491,31 +560,33 @@ static int map_impl(void *p,const char *path,uint64_t first,IfsFsExtentV2 *out,u
     return *written?IFS_FS_OK:IFS_FS_END;
 }
 #ifndef IFS_BOOT_FIRMWARE
-static void p16(uint8_t *p,uint32_t n,unsigned be){p[be?0:1]=(uint8_t)(n>>8);p[be?1:0]=(uint8_t)n;}
+static void p16(uint8_t *p,uint32_t n,unsigned be){p[be==1?0:1]=(uint8_t)(n>>8);p[be==1?1:0]=(uint8_t)n;}
 static void p32(uint8_t *p,uint32_t n,unsigned be){p16(p+(be?0:2),n>>16,be);p16(p+(be?2:0),n,be);}
-static void p24(uint8_t *p,uint32_t n,unsigned be){p[be?0:2]=(uint8_t)(n>>16);p[1]=(uint8_t)(n>>8);p[be?2:0]=(uint8_t)n;}
+static void p24(uint8_t *p,uint32_t n,unsigned be){if(be==2){p[0]=(uint8_t)(n>>16);p[1]=(uint8_t)n;p[2]=(uint8_t)(n>>8);}
+ else{p[be?0:2]=(uint8_t)(n>>16);p[1]=(uint8_t)(n>>8);p[be?2:0]=(uint8_t)n;}}
 static int wr(const Volume *v,uint64_t at,const void *p,uint32_t n)
 {return ifs_fs_host_write_bytes_v2(&v->host,at,p,n);}
 static int flush(const Volume *v){return v->host.flush(v->host.context)?IFS_FS_IO_ERROR:IFS_FS_OK;}
 /* Rebuild the canonical stacked free-list cache: when the cache fills,
  * the next free zone stores the previous cache and becomes its successor.
  * The terminal zero entry is not itself a free block. */
-static int build_free(Volume *v,uint8_t sb[512])
+static int build_free(Volume *v,uint8_t *sb)
 {
     uint8_t cache[FREE_CACHE*4],raw[MAX_BLOCK];zero(cache,sizeof(cache));
-    unsigned count=1;uint32_t total=0;
+    const Layout *l=&layouts[v->flavor];
+    unsigned count=v->flavor==SYSV_COHERENT?0:1;uint32_t total=0;
     for(uint32_t b=v->blocks;b>v->first;){
         --b;if(!free_zone(v,b))continue;
-        if(count==FREE_CACHE){
-            zero(raw,v->block);p16(raw,count,v->be);copy(raw+(v->r4?4:2),cache,count*4);
+        if(count==l->cache||(!count&&!total)){
+            zero(raw,v->block);p16(raw,count,v->be);copy(raw+l->chunk,cache,count*4);
             int rc=wr(v,(uint64_t)b*v->block,raw,v->block);if(rc)return rc;
             zero(cache,sizeof(cache));count=0;
         }
         p32(cache+4*count++,b,v->be);total++;
     }
-    p16(sb+(v->r4?8:6),count,v->be);
-    copy(sb+(v->r4?12:8),cache,sizeof(cache));
-    p32(sb+(v->r4?432:426),total,v->be);v->free_blocks=total;
+    p16(sb+l->nfree,count,v->be);
+    copy(sb+l->free,cache,l->cache*4u);
+    p32(sb+l->tfree,total,v->be);v->free_blocks=total;
     return IFS_FS_OK;
 }
 /* Native SysV metadata has no journal. Stage all changed blocks in
@@ -523,7 +594,7 @@ static int build_free(Volume *v,uint8_t sb[512])
  * allocation or inode changes. On interruption refuse further access;
  * never describe an interrupted transaction as a clean volume. */
 typedef struct Change {struct Change *next;uint32_t b;uint8_t bytes[MAX_BLOCK];} Change;
-typedef struct {Volume *v;Change *head;uint8_t *free;uint8_t sb[512];} Tx;
+typedef struct {Volume *v;Change *head;uint8_t *free;uint8_t sb[1024];} Tx;
 static uint64_t inode_at(Volume *v,uint32_t id){return (uint64_t)2*v->block+(uint64_t)(id-1)*INODE;}
 static int tx_begin(Volume *v,Tx *t)
 {
@@ -532,7 +603,7 @@ static int tx_begin(Volume *v,Tx *t)
     if(v->host.capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
     if(v->recovery)return IFS_FS_BUSY;
     int rc=scan_ownership(v,1);if(!rc)rc=check_namespace(v);if(rc)return rc;
-    rc=rd(v,512,t->sb,512);if(rc)return rc;
+    rc=rd(v,v->super_at,t->sb,layouts[v->flavor].bytes);if(rc)return rc;
     size_t n=(v->blocks+7u)/8;t->free=v->host.allocate(v->host.context,n);
     if(!t->free)return IFS_FS_NO_MEMORY;
     copy(t->free,v->free_map,n);return IFS_FS_OK;
@@ -653,7 +724,8 @@ static int tx_commit(Tx *t)
     Volume *v=t->v;
     /* Rebuild the inode cache from the proposed inode table, not from a
      * stale s_ninode count. Staging reads remain non-destructive. */
-    uint32_t total=0,n=0;unsigned off=v->r4?216:210;
+    const Layout *l=&layouts[v->flavor];
+    uint32_t total=0,n=0;unsigned off=l->inodes;
     zero(t->sb+off,200);
     for(uint32_t id=3;id<=v->inodes;id++){
         uint8_t stored[INODE],*raw=stored;uint64_t at=inode_at(v,id);
@@ -662,10 +734,12 @@ static int tx_commit(Tx *t)
         else {int rc=rd(v,at,stored,INODE);if(rc)return rc;}
         if(!u16(raw,v->be)&&!u16(raw+2,v->be)){total++;if(n<100)p16(t->sb+off+2*n++,id,v->be);}
     }
-    p16(t->sb+(v->r4?212:208),n,v->be);p16(t->sb+(v->r4?436:430),total,v->be);
-    uint8_t dirty[512];int rc=rd(v,512,dirty,512);if(rc)return rc;
-    p32(dirty+500,0,v->be);v->stale=1;
-    rc=wr(v,512,dirty,512);if(!rc)rc=flush(v);if(rc)return rc;
+    p16(t->sb+l->ninode,n,v->be);p16(t->sb+l->tinode,total,v->be);
+    uint8_t dirty[1024];int rc=rd(v,v->super_at,dirty,l->bytes);if(rc)return rc;
+    if(v->flavor<=SYSV_R4)p32(dirty+l->dirty,0,v->be);
+    else dirty[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0:1);
+    v->stale=1;
+    rc=wr(v,v->super_at,dirty,l->bytes);if(!rc)rc=flush(v);if(rc)return rc;
     for(Change *p=t->head;p;p=p->next){
         if(p->b>=v->first&&tx_is_free(t,p->b))continue;
         rc=wr(v,(uint64_t)p->b*v->block,p->bytes,v->block);if(rc)return rc;
@@ -674,9 +748,9 @@ static int tx_commit(Tx *t)
     rc=build_free(v,t->sb);if(!rc)rc=flush(v);
     if(!rc)rc=scan_ownership(v,1);
     if(!rc)rc=check_namespace(v);
-    if(!rc)rc=wr(v,512,t->sb,512);
+    if(!rc)rc=wr(v,v->super_at,t->sb,l->bytes);
     if(!rc)rc=flush(v);
-    if(!rc){v->stale=0;v->revision++;copy(v->label,t->sb+(v->r4?440:432),6);}
+    if(!rc){v->stale=0;v->revision++;copy(v->label,t->sb+l->label,6);}
     return rc;
 }
 static int mutate_data(void *handle,const char *path,uint64_t at,const void *src,uint32_t n,int trunc)
@@ -855,7 +929,9 @@ static int set_label_impl(void *handle,const char *label)
     Volume *v=mounted(handle);if(!v||!label)return IFS_FS_INVALID;
     unsigned n=0;while(label[n]&&n<7)n++;if(n>6)return IFS_FS_INVALID;
     Tx t;int rc=tx_begin(v,&t);if(rc){tx_end(&t);return rc;}
-    unsigned off=v->r4?440:432;zero(t.sb+off,6);copy(t.sb+off,label,n);
+    unsigned off=layouts[v->flavor].label;
+    if(v->flavor==SYSV_COHERENT&&!(n==6&&(same(label,"noname",6)||same(label,"xxxxx ",6)))){tx_end(&t);return IFS_FS_UNSUPPORTED;}
+    zero(t.sb+off,6);copy(t.sb+off,label,n);
     rc=tx_commit(&t);tx_end(&t);return rc;
 }
 static int sync_impl(void *handle)
@@ -982,17 +1058,19 @@ static int repair_impl(void *handle,uint32_t flags,uint64_t *repairs)
     if(v->host.capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
     if(!v->recovery){uint64_t errors;return check_impl(handle,0,&errors);}
     int rc=scan_ownership(v,1);if(!rc)rc=check_namespace(v);if(rc)return rc;
-    uint8_t sb[512];rc=rd(v,512,sb,512);if(rc)return rc;
-    unsigned off=v->r4?216:210,n=0,total=0;zero(sb+off,200);
+    const Layout *l=&layouts[v->flavor];
+    uint8_t sb[1024];rc=rd(v,v->super_at,sb,l->bytes);if(rc)return rc;
+    unsigned off=l->inodes,n=0,total=0;zero(sb+off,200);
     for(uint32_t id=3;id<=v->inodes;id++){
         uint8_t raw[INODE];rc=rd(v,inode_at(v,id),raw,INODE);if(rc)return rc;
         if(!u16(raw,v->be)&&!u16(raw+2,v->be)){total++;if(n<100)p16(sb+off+2*n++,id,v->be);}
     }
-    p16(sb+(v->r4?212:208),n,v->be);p16(sb+(v->r4?436:430),total,v->be);
+    p16(sb+l->ninode,n,v->be);p16(sb+l->tinode,total,v->be);
     v->stale=1;rc=build_free(v,sb);if(!rc)rc=flush(v);
     if(!rc){
-        p32(sb+500,v->r4?UINT32_C(0x7c269d38)-u32(sb+420,v->be):UINT32_C(0xcb096f43),v->be);
-        rc=wr(v,512,sb,512);if(!rc)rc=flush(v);
+        if(v->flavor<=SYSV_R4)p32(sb+l->dirty,v->r4?UINT32_C(0x7c269d38)-u32(sb+l->time,v->be):UINT32_C(0xcb096f43),v->be);
+        else sb[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0x46:0);
+        rc=wr(v,v->super_at,sb,l->bytes);if(!rc)rc=flush(v);
     }
     if(!rc){v->recovery=0;v->stale=0;v->revision++;*repairs=1;}
     return rc;
@@ -1038,18 +1116,25 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
 {
     if(!ifs_fs_host_v2_valid(h)||flags)return IFS_FS_INVALID;
     if(h->capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
-    if(variant<1||variant>12)return IFS_FS_UNSUPPORTED;
+    if(variant<1||variant>17)return IFS_FS_UNSUPPORTED;
     /* Preserve existing 1..4 formatting selectors; 5..8 select 512-byte
      * blocks and 9..12 select 2048-byte blocks. Probe identity remains
      * the release/byte-order variant, with block size in volume info. */
-    uint32_t block=variant<=4?1024u:variant<=8?512u:2048u;
-    variant=(variant-1u)%4u+1u;
+    unsigned flavor,order;
+    uint32_t block;
+    if(variant<=12){block=variant<=4?1024u:variant<=8?512u:2048u;
+        variant=(variant-1u)%4u+1u;flavor=variant>=3?SYSV_R4:SYSV_R2;order=(variant-1u)%2;}
+    else if(variant<=15){block=512;flavor=variant==15?SYSV_COHERENT:SYSV_V7;order=variant==13?0:2;}
+    else{block=1024;flavor=SYSV_XENIX;order=variant-16u;}
+    
     if(h->volume_bytes%block||h->volume_bytes/block<32||h->volume_bytes/block>MAX_ZONES)return IFS_FS_INVALID;
     unsigned len=0;if(label)while(label[len]&&len<7)len++;
     if(len>6)return IFS_FS_INVALID;
+    if(flavor==SYSV_COHERENT&&len&&!(len==6&&(same(label,"noname",6)||same(label,"xxxxx ",6))))return IFS_FS_UNSUPPORTED;
     for(unsigned i=0;i<SLOTS;i++)if(slots[i].token)return IFS_FS_BUSY;
     Volume v={.host=*h,.block=block,.blocks=(uint32_t)(h->volume_bytes/block),
-        .be=(variant-1)%2,.r4=variant>=3};
+        .be=order,.r4=flavor==SYSV_R4,.flavor=flavor,.super_at=flavor==SYSV_XENIX?1024:512};
+    const Layout *l=&layouts[flavor];
     uint32_t inode_blocks=v.blocks/32;
     if(!inode_blocks)inode_blocks=1;
     uint32_t max_inode_blocks=65535u/(block/INODE);
@@ -1059,8 +1144,8 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     if(!v.free_map)return IFS_FS_NO_MEMORY;
     zero(v.free_map,(v.blocks+7u)/8);
     for(uint32_t b=v.first+1;b<v.blocks;b++)v.free_map[b/8]|=(uint8_t)(1u<<(b%8));
-    uint8_t sb[512],data[MAX_BLOCK];zero(sb,sizeof(sb));zero(data,sizeof(data));
-    int rc=wr(&v,512,sb,sizeof(sb));if(!rc)rc=flush(&v);
+    uint8_t sb[1024],data[MAX_BLOCK];zero(sb,sizeof(sb));zero(data,sizeof(data));
+    int rc=wr(&v,v.super_at,sb,l->bytes);if(!rc)rc=flush(&v);
     for(uint32_t b=2;!rc&&b<v.first;b++){
         zero(data,v.block);
         if(b==2){
@@ -1079,17 +1164,20 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     if(!rc)rc=build_free(&v,sb);
     if(!rc)rc=flush(&v);
     if(!rc){
-        p16(sb,v.first,v.be);p32(sb+(v.r4?4:2),v.blocks,v.be);
+        p16(sb,v.first,v.be);p32(sb+l->fsize,v.blocks,v.be);
         unsigned n=v.inodes-2<100?v.inodes-2:100;
-        p16(sb+(v.r4?212:208),n,v.be);
-        for(unsigned i=0;i<n;i++)p16(sb+(v.r4?216:210)+2*i,i+3,v.be);
-        p16(sb+(v.r4?436:430),v.inodes-2,v.be);
-        if(label)copy(sb+(v.r4?440:432),label,len);
+        p16(sb+l->ninode,n,v.be);
+        for(unsigned i=0;i<n;i++)p16(sb+l->inodes+2*i,i+3,v.be);
+        p16(sb+l->tinode,v.inodes-2,v.be);
+        if(label)copy(sb+l->label,label,len);
+        if(flavor==SYSV_COHERENT){if(!len)copy(sb+l->label,"noname",6);copy(sb+l->label+6,"nopack",6);}
         uint32_t now=v.r4?1000000000u:300000000u;
-        p32(sb+(v.r4?420:414),now,v.be);
-        p32(sb+500,v.r4?UINT32_C(0x7c269d38)-now:UINT32_C(0xcb096f43),v.be);
-        p32(sb+504,MAGIC,v.be);p32(sb+508,block==512?1:block==1024?2:3,v.be);
-        rc=wr(&v,512,sb,sizeof(sb));if(!rc)rc=flush(&v);
+        p32(sb+l->time,now,v.be);
+        if(flavor<=SYSV_R4){
+            p32(sb+l->dirty,v.r4?UINT32_C(0x7c269d38)-now:UINT32_C(0xcb096f43),v.be);
+            p32(sb+504,MAGIC,v.be);p32(sb+508,block==512?1:block==1024?2:3,v.be);
+        }else if(flavor==SYSV_XENIX){sb[l->dirty]=0x46;p32(sb+1016,XENIX_MAGIC,v.be);p32(sb+1020,2,v.be);}
+        rc=wr(&v,v.super_at,sb,l->bytes);if(!rc)rc=flush(&v);
     }
     dispose(&v);return rc;
 }
