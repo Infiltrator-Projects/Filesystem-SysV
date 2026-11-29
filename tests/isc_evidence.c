@@ -68,12 +68,12 @@ static void fs(const unsigned char *p,size_t n,const char *prefix,size_t base)
             const unsigned char *d=p+(size_t)z*b+off%b;uint32_t child=u16(d);
             char name[15];memcpy(name,d+2,14);name[14]=0;
             if(!child)continue;
-            if(strstr(name,".lzw")||strstr(name,"fromlzw")||strstr(name,"tolzw")||
+            if(id==131||id==359||id==355||strstr(name,".lzw")||strstr(name,"fromlzw")||strstr(name,"tolzw")||
                strstr(name,"dir.h")||strstr(name,"filsys")||strstr(name,"s5l")){
                 selected[child]=1;
-                if(strstr(name,"dir.h")||strstr(name,"fromlzw")||strstr(name,"mkfs")||
+                if(id==131||id==359||id==355||strstr(name,"dir.h")||strstr(name,"fromlzw")||strstr(name,"mkfs")||
                    strstr(name,"fsdb")||strstr(name,"filsys")||strstr(name,"s5l"))
-                    printf("ISC targeted entry %u %s\n",child,name);
+                    printf("ISC targeted entry %u %s parent=%u\n",child,name,id);
             }
         }
     }
