@@ -13,3 +13,5 @@ Scope limits: AFS/EAFS native namespace and file reading are implemented, but th
 [Manual](docs/SysV.pdf) · [Technical reference](docs/SysV-TECHNICAL-REFERENCE.md) · [Migration status](MIGRATION_STATUS.md)
 
 Development profile: selector 20 / probe 17 implements the big-endian 512-byte Tandy 68000 Xenix 3.x System III-derived superblock, following the historical header comparison at https://github.com/jaylogue/retro-fuse/wiki/Xenix-Filesystem-Comparison . The full native mutation suite exercises it; independent archived Tandy media qualification remains required. Other early Xenix variants are not implied.
+
+Development selectors 21/22 (probe 18/19) implement the early V7-derived Altos/TRS-Xenix 512-byte little/big-endian layout, preserving its separate clean byte. Select explicitly via Common V2 options `sysv` / `xenix-v7-le` or `xenix-v7-be` (11 bytes). Original media qualification is outstanding; no signatureless write guessing is introduced.
