@@ -32,7 +32,7 @@ typedef struct {
     IfsFsHostRuntimeV2 host;
     uint32_t block,blocks,inodes,first,free_blocks,variant;
     unsigned be,r4,flavor;
-    uint64_t super_at;
+    uint64_t super_at,prefix;
     uint8_t *free_map,*owned;
     unsigned stale,recovery;
     uint64_t revision;
@@ -55,7 +55,7 @@ static uint32_t u32(const uint8_t *p,unsigned be){return be?u16(p,be)<<16|u16(p+
 static uint32_t u24(const uint8_t *p,unsigned be)
 {return be==2?((uint32_t)p[0]<<16|((uint32_t)p[2]<<8)|p[1]):be==1?((uint32_t)p[0]<<16|((uint32_t)p[1]<<8)|p[2]):((uint32_t)p[2]<<16|((uint32_t)p[1]<<8)|p[0]);}
 static int rd(const Volume *v,uint64_t off,void *p,uint32_t n)
-{return ifs_fs_host_read_bytes_v2(&v->host,off,p,n);}
+{return ifs_fs_host_read_bytes_v2(&v->host,v->prefix+off,p,n);}
 static int cancel(const Volume *v){return v->host.cancelled&&v->host.cancelled(v->host.context);}
 static int free_zone(const Volume *v,uint32_t b)
 {return v->free_map&&(v->free_map[b/8]&(1u<<(b%8)));}
@@ -290,7 +290,7 @@ static int load_layout(Volume *v,const uint8_t *sb,int strict)
     v->first=u16(sb,v->be);v->blocks=u32(sb+l->fsize,v->be);
     v->free_blocks=u32(sb+l->tfree,v->be);
     if(v->blocks>MAX_ZONES||v->first<=2||v->first>=v->blocks||
-       v->blocks>v->host.volume_bytes/v->block||
+       v->prefix>v->host.volume_bytes||v->blocks>(v->host.volume_bytes-v->prefix)/v->block||
        (!v->recovery&&v->flavor!=SYSV_V7&&v->free_blocks>v->blocks-v->first))
         return IFS_FS_CORRUPT;
     uint64_t inodes=(uint64_t)(v->first-2)*v->block/INODE;
@@ -328,6 +328,21 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
     if(h->volume_bytes<1024)return IFS_FS_NOT_FOUND;
     uint8_t sb[1024];v.super_at=512;
     int rc=rd(&v,512,sb,512);if(rc)return rc;
+    /* Historical System V floppy/track offsets: scan only documented
+     * placements and require an unambiguous signed superblock. */
+    if(u32(sb+504,0)!=MAGIC&&u32(sb+504,1)!=MAGIC){
+        static const uint32_t prefixes[]={9u*1024u,15u*1024u,18u*1024u};
+        uint8_t candidate[512];unsigned matches=0;
+        for(unsigned i=0;i<3;i++){
+            uint64_t off=prefixes[i];
+            if(off+1024u>h->volume_bytes)continue;
+            rc=ifs_fs_host_read_bytes_v2(h,off+512u,candidate,512);if(rc)return rc;
+            if(u32(candidate+504,0)==MAGIC||u32(candidate+504,1)==MAGIC){
+                if(++matches>1)return IFS_FS_UNSUPPORTED;
+                v.prefix=off;copy(sb,candidate,512);
+            }
+        }
+    }
     if(u32(sb+504,0)==MAGIC||u32(sb+504,1)==MAGIC){
         v.be=u32(sb+504,0)==MAGIC?0:1;
         uint32_t type=u32(sb+508,v.be),state=u32(sb+500,v.be);
@@ -340,7 +355,7 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
         }
         v.r4=(unsigned)r4;v.flavor=r4?SYSV_R4:SYSV_R2;
         v.variant=(r4?3u:1u)+v.be;
-        rc=load_layout(&v,sb,0);
+        rc=load_layout(&v,sb,v.prefix!=0);
     }else if((same(sb+484,"noname",6)||same(sb+484,"xxxxx ",6))&&
              (same(sb+490,"nopack",6)||same(sb+490,"xxxxx\n",6))){
         v.flavor=SYSV_COHERENT;v.be=2;v.block=512;v.variant=7;
@@ -510,9 +525,10 @@ static int check_impl(void *p,uint32_t flags,uint64_t *errors)
 }
 static unsigned zone_state(Volume *v,uint64_t at,uint64_t *end)
 {
-    uint64_t limit=(uint64_t)v->blocks*v->block;
+    uint64_t limit=v->prefix+(uint64_t)v->blocks*v->block;
+    if(at<v->prefix){*end=v->prefix;return IFS_FS_SPACE_RESERVED;}
     if(at>=limit){*end=v->host.volume_bytes;return IFS_FS_SPACE_RESERVED;}
-    uint32_t b=(uint32_t)(at/v->block);*end=(uint64_t)(b+1)*v->block;
+    uint32_t b=(uint32_t)((at-v->prefix)/v->block);*end=v->prefix+(uint64_t)(b+1)*v->block;
     if(b<v->first)return IFS_FS_SPACE_RESERVED;
     if(free_zone(v,b))return IFS_FS_SPACE_FREE;
     if(v->owned[b/8]&(1u<<(b%8)))return IFS_FS_SPACE_ALLOCATED;
@@ -555,7 +571,7 @@ static int map_impl(void *p,const char *path,uint64_t first,IfsFsExtentV2 *out,u
         }
         if(index++>=first&&*written<cap){
             uint64_t end=j*v->block;if(end>e.node.tree.bytes)end=e.node.tree.bytes;
-            out[(*written)++]=(IfsFsExtentV2){i*v->block,(uint64_t)b*v->block,end-i*v->block,0,0};
+            out[(*written)++]=(IfsFsExtentV2){i*v->block,v->prefix+(uint64_t)b*v->block,end-i*v->block,0,0};
         }
         i=j;
     }
@@ -567,7 +583,7 @@ static void p32(uint8_t *p,uint32_t n,unsigned be){p16(p+(be?0:2),n>>16,be);p16(
 static void p24(uint8_t *p,uint32_t n,unsigned be){if(be==2){p[0]=(uint8_t)(n>>16);p[1]=(uint8_t)n;p[2]=(uint8_t)(n>>8);}
  else{p[be?0:2]=(uint8_t)(n>>16);p[1]=(uint8_t)(n>>8);p[be?2:0]=(uint8_t)n;}}
 static int wr(const Volume *v,uint64_t at,const void *p,uint32_t n)
-{return ifs_fs_host_write_bytes_v2(&v->host,at,p,n);}
+{return ifs_fs_host_write_bytes_v2(&v->host,v->prefix+at,p,n);}
 static int flush(const Volume *v){return v->host.flush(v->host.context)?IFS_FS_IO_ERROR:IFS_FS_OK;}
 /* Rebuild the canonical stacked free-list cache: when the cache fills,
  * the next free zone stores the previous cache and becomes its successor.
@@ -721,6 +737,14 @@ static int tx_resize(Tx *t,uint8_t *raw,uint64_t size)
     }
     p32(raw+8,(uint32_t)size,v->be);return IFS_FS_OK;
 }
+static int touch(Volume *v,uint8_t *raw,unsigned mask)
+{
+    if(!v->host.realtime_ns)return IFS_FS_OK;
+    uint64_t now=v->host.realtime_ns(v->host.context)/UINT64_C(1000000000);
+    if(now>UINT32_MAX)return IFS_FS_INVALID;
+    for(unsigned i=0;i<3;i++)if(mask&(1u<<i))p32(raw+52+i*4,(uint32_t)now,v->be);
+    return IFS_FS_OK;
+}
 static int tx_commit(Tx *t)
 {
     Volume *v=t->v;
@@ -737,6 +761,12 @@ static int tx_commit(Tx *t)
         if(!u16(raw,v->be)&&!u16(raw+2,v->be)){total++;if(n<100)p16(t->sb+off+2*n++,id,v->be);}
     }
     p16(t->sb+l->ninode,n,v->be);p16(t->sb+l->tinode,total,v->be);
+    if(v->host.realtime_ns&&v->flavor!=SYSV_R2){
+        uint64_t now=v->host.realtime_ns(v->host.context)/UINT64_C(1000000000);
+        if(now>UINT32_MAX)return IFS_FS_INVALID;
+        p32(t->sb+l->time,(uint32_t)now,v->be);
+        if(v->r4)p32(t->sb+l->dirty,UINT32_C(0x7c269d38)-(uint32_t)now,v->be);
+    }
     uint8_t dirty[1024];int rc=rd(v,v->super_at,dirty,l->bytes);if(rc)return rc;
     if(v->flavor<=SYSV_R4)p32(dirty+l->dirty,0,v->be);
     else dirty[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0:1);
@@ -767,6 +797,7 @@ static int mutate_data(void *handle,const char *path,uint64_t at,const void *src
     uint64_t size=trunc?at:(at+n>e.node.tree.bytes?at+n:e.node.tree.bytes);
     if(!rc)rc=tx_resize(&t,raw,size);
     if(!rc&&!trunc)rc=tx_put(&t,raw,at,src,n);
+    if(!rc)rc=touch(v,raw,6);
     if(!rc)rc=tx_commit(&t);
     tx_end(&t);return rc;
 }
@@ -835,6 +866,8 @@ static int create_node(void *handle,const char *path,uint32_t type,const char *t
         }
         if(!rc&&targetlen){rc=tx_resize(&t,raw,targetlen);if(!rc)rc=tx_put(&t,raw,0,target,targetlen);}
         if(!rc)rc=tx_dent(&t,dir,at,id,name,len);
+        if(!rc)rc=touch(v,raw,7);
+        if(!rc)rc=touch(v,dir,6);
         if(!rc)rc=tx_commit(&t);
     }
     tx_end(&t);return rc;
@@ -861,6 +894,8 @@ static int remove_impl(void *handle,const char *path)
             if(!rc&&directory){uint32_t n=u16(dir+2,v->be);if(n<3)rc=IFS_FS_CORRUPT;else p16(dir+2,n-1,v->be);}
         }else p16(raw+2,links-1,v->be);
         if(!rc)rc=tx_dent(&t,dir,at,0,NULL,0);
+        if(!rc&&u16(raw,v->be))rc=touch(v,raw,4);
+        if(!rc)rc=touch(v,dir,6);
         if(!rc)rc=tx_commit(&t);
     }
     tx_end(&t);return rc;
@@ -900,6 +935,9 @@ static int rename_impl(void *handle,const char *oldpath,const char *newpath)
             if(!rc)rc=tx_dent(&t,raw,DIRENT,dst.node.id,"..",2);
         }
     }
+    if(!rc){uint8_t *raw;rc=tx_raw_inode(&t,id,&raw);if(!rc)rc=touch(v,raw,4);}
+    if(!rc)rc=touch(v,s,6);
+    if(!rc&&s!=d)rc=touch(v,d,6);
     if(!rc)rc=tx_commit(&t);
     tx_end(&t);return rc;
 }
@@ -923,6 +961,8 @@ static int hardlink_impl(void *handle,const char *existing,const char *path)
         if(links>=126)rc=IFS_FS_NO_SPACE;
         else{p16(raw+2,links+1,v->be);rc=tx_dent(&t,dir,at,e.node.id,name,len);}
     }
+    if(!rc)rc=touch(v,raw,4);
+    if(!rc)rc=touch(v,dir,6);
     if(!rc)rc=tx_commit(&t);
     tx_end(&t);return rc;
 }
