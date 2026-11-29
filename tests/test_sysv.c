@@ -318,5 +318,28 @@ int main(int argc,char **argv)
         uint64_t errors;assert(vol->check(v,0,&errors)==0&&!errors);
         assert(core->unmount(v)==0&&!allocs);
     }
+    if(hosted)for(big=0;big<2;big++){
+        sector=512;memset(disk,0,sizeof disk);
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
+          .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
+          .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
+          .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
+        assert(vol->format(&h,3+big,"ACTIVE",0)==0);
+        void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};uint64_t repaired;
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(core->create(v,"/proof",IFS_FS_ENTRY_FILE)==0);
+        assert(core->write(v,"/proof",0,"proof",5)==0);
+        assert(core->unmount(v)==0&&!allocs);
+        for(unsigned form=0;form<2;form++){
+            p32(disk+512+500,form?0x5e72d81au-1000000000u:0x5e72d81au);
+            assert(core->mount(&h,&v,&i)==0&&v);
+            assert(core->write(v,"/proof",0,"X",1)==IFS_FS_BUSY);
+            assert(vol->repair(v,0,&repaired)==0&&repaired==1);
+            char out[5];assert(core->read(v,"/proof",0,out,5)==0&&!memcmp(out,"proof",5));
+            assert(core->unmount(v)==0&&!allocs);
+        }
+        p32(disk+512+500,0xbadbc14bu);uint32_t variant=99;
+        assert(core->probe(&h,&variant)==IFS_FS_UNSUPPORTED&&!variant&&!allocs);
+    }
     puts("SysV R2/R4, endian, geometry, free-chain, sparse and indirect reads and native mutations PASS");dlclose(lib);return 0;
 }
