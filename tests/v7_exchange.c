@@ -38,7 +38,10 @@ static void oracle_open(const char *path,int create)
 }
 static void oracle_write(const char *path)
 {
-    int fd=v7fs_open(path,O_WRONLY|O_CREAT|O_TRUNC,0644);assert(fd>=0);
+    /* Upstream v7fs_open uses a lookup-only namei for O_CREAT;
+     * use the original kernel mknod path to establish the parent inode. */
+    assert(v7fs_mknod(path,0644,0)==0);
+    int fd=v7fs_open(path,O_WRONLY,0);assert(fd>=0);
     assert(v7fs_write(fd,proof,LENGTH)==LENGTH);
     assert(v7fs_close(fd)==0);
 }
