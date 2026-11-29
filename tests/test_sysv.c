@@ -175,7 +175,8 @@ int main(int argc,char **argv)
         assert(core->write(v,"/filler",0,"F",1)==0);
         assert(core->write(v,"/sparse",12u*B,"B",1)==0);
         assert(vol->query(v,&i)==0);uint64_t sparse_free=i.free_bytes;
-        assert(defrag->plan(v,"/sparse",0,&plan)==0&&plan);
+        assert(meta->hardlink(v,"/sparse","/sparsealias")==0);
+        assert(defrag->plan(v,"/",0,&plan)==0&&plan);
         assert(defrag->execute(v,plan,&moved)==0&&moved==B+1u);
         assert(defrag->verify(v,plan)==0);defrag->release_plan(v,plan);
         assert(defrag->map(v,"/sparse",0,extents,20,&count)==0&&count==3);
@@ -186,6 +187,8 @@ int main(int argc,char **argv)
         assert(core->read(v,"/sparse",0,out,B)==0&&out[0]=='A');
         assert(core->read(v,"/sparse",B,out,B)==0);for(unsigned j=0;j<B;j++)assert(!out[j]);
         assert(core->read(v,"/sparse",12u*B,out,1)==0&&out[0]=='B');
+        assert(core->read(v,"/sparsealias",12u*B,out,1)==0&&out[0]=='B');
+        assert(core->remove(v,"/sparsealias")==0);
         assert(core->remove(v,"/sparse")==0&&core->remove(v,"/filler")==0);
         uint64_t single=10u*B,double_at=(10u+B/4u)*B,triple_at=(10u+B/4u+(B/4u)*(B/4u))*B;
         assert(core->write(v,"/dir/file",single+3,"S",1)==0);
