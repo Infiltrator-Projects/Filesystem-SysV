@@ -52,6 +52,7 @@ static int wr(void *c,uint64_t off,const void *in,uint32_t n)
  if(fail_write_after>0)fail_write_after--;
  memcpy(disk+off,in,n);return 0;}
 static int flush(void *c){(void)c;return fail?-1:0;}
+static uint64_t clock_now(void *c){(void)c;return UINT64_C(1795910400000000000);}
 static void *alloc(void *c,size_t n){(void)c;void *p=malloc(n);if(p)++allocs;return p;}
 static void drop(void *c,void *p){(void)c;if(p){assert(allocs);--allocs;free(p);}}
 int main(int argc,char **argv)
@@ -214,6 +215,37 @@ int main(int argc,char **argv)
             for(unsigned j=0;j<n;j++){assert(runs[j].physical_offset==at&&runs[j].length&&runs[j].state!=IFS_FS_SPACE_UNKNOWN);at+=runs[j].length;if(runs[j].state==IFS_FS_SPACE_FREE)freebytes+=runs[j].length;}
         }
         assert(allocation->map(v,at,runs,4,&n)==IFS_FS_END&&!n&&freebytes==initial);
+        assert(core->unmount(v)==0&&!allocs);
+    }
+    /* Generate a conventional native volume, shift it by the documented
+     * whole-track prefix, then prove that physical maps and writes remain
+     * partition-relative and never overwrite that prefix. */
+    if(hosted)for(unsigned shift=9;shift<=18;shift+=shift==9?6:3){
+        unsigned prefix=shift*1024u;sector=512;
+        memset(disk,0,sizeof disk);
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
+          .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE|IFS_FS_HOST_CLOCK,.volume_bytes=sizeof disk-prefix,
+          .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
+          .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop,
+          .monotonic_ns=clock_now,.realtime_ns=clock_now};
+        assert(vol->format(&h,3,"SHIFT",0)==0);
+        memmove(disk+prefix,disk,sizeof disk-prefix);memset(disk,0xa6,prefix);
+        h.volume_bytes=sizeof disk;
+        void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
+        uint32_t variant=0;assert(core->probe(&h,&variant)==0&&variant==3);
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(core->create(v,"/track.bin",IFS_FS_ENTRY_FILE)==0);
+        assert(core->write(v,"/track.bin",0,"TRACK",5)==0);
+        IfsFsMetadataV2 m={.structure_bytes=sizeof m};
+        assert(meta->get(v,"/track.bin",&m)==0&&m.accessed_ns==(int64_t)clock_now(NULL)&&m.modified_ns==(int64_t)clock_now(NULL)&&m.changed_ns==(int64_t)clock_now(NULL));
+        IfsFsExtentV2 e[2];uint32_t n;
+        assert(defrag->map(v,"/track.bin",0,e,2,&n)==0&&n==1&&e[0].physical_offset>=prefix&&!memcmp(disk+e[0].physical_offset,"TRACK",5));
+        IfsFsAllocationRangeV2 range[1];assert(allocation->map(v,0,range,1,&n)==0&&n==1&&range[0].state==IFS_FS_SPACE_RESERVED&&range[0].length>=prefix);
+        assert(core->unmount(v)==0&&!allocs);
+        for(unsigned j=0;j<prefix;j++)assert(disk[j]==0xa6);
+        assert(core->mount(&h,&v,&i)==0&&v);
+        char out[5];assert(core->read(v,"/track.bin",0,out,5)==0&&!memcmp(out,"TRACK",5));
+        uint64_t errors;assert(vol->check(v,0,&errors)==0&&!errors);
         assert(core->unmount(v)==0&&!allocs);
     }
     puts("SysV R2/R4, endian, geometry, free-chain, sparse and indirect reads and native mutations PASS");dlclose(lib);return 0;
