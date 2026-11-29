@@ -379,6 +379,22 @@ int main(int argc,char **argv)
         assert(vol->query(v,&i)==0&&i.free_bytes==freebytes);
         assert(core->unmount(v)==0&&!allocs);
         assert(core->probe(&h,&variant)==0&&variant==3+big);
+        /* Positive incorrect link counts are repairable only where the
+         * complete directory graph establishes the actual reference count. */
+        memcpy(disk,saved,sizeof disk);
+        p16(disk+2*B+64+2,7); /* root */
+        p16(disk+2*B+128+2,5); /* first regular file */
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(vol->check(v,0,&errors)==IFS_FS_CORRUPT&&errors==1);
+        assert(vol->repair(v,0,&repaired)==0&&repaired==3);
+        assert(vol->check(v,0,&errors)==0&&!errors);
+        assert(core->read(v,"/first",0,out,8)==0&&!memcmp(out,"PRESERVE",8));
+        assert(core->unmount(v)==0&&!allocs);
+        /* A live but unreachable inode must not be discarded as free. */
+        memcpy(disk,saved,sizeof disk);
+        unsigned root_block=2+(sizeof disk/B)/32;
+        memset(disk+root_block*B+3*16,0,16);
+        assert(core->mount(&h,&v,&i)==IFS_FS_CORRUPT&&!v&&!allocs);
         /* Byte-authored duplicate names without cross-linked blocks. */
         memcpy(disk,saved,sizeof disk);
         unsigned first_data=2+(sizeof disk/B)/32;
