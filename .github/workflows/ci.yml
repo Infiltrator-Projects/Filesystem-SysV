@@ -84,4 +84,4 @@ jobs:
           test ! -e "/$pdf"
           test ! -e "/$so"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-          gh release create "v$version" --target "$GITHUB_SHA" --title "SysV v$version" --notes "Native SysV R2/R4 read/write and format at all three block sizes; V7, Coherent and 1KiB Xenix layouts; track offsets, links, metadata, allocation, dense defrag and bounded dirty-state recovery. Exact-revision CI; independent vintage media, SCO EAFS, sparse defrag and physical BOOT remain unqualified." "dist/$deb" "$run"
+          gh release create "v$version" --target "$GITHUB_SHA" --title "SysV v$version" --notes "Native SysV provider with sparse and whole-volume relocation, special inodes, scrub, and SCO ES51K extended names. Proprietary AFS/EAFS allocation, ISC variants, other Xenix layouts and physical BOOT remain unqualified." "dist/$deb" "$run"
