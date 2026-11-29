@@ -1320,6 +1320,13 @@ static int tx_new_inode(Tx *t,uint32_t *id,uint8_t **raw)
     }
     return IFS_FS_NO_SPACE;
 }
+/* Conventional R2/R4 S5 follows the same 126-link interoperability
+ * ceiling as Linux sysv's SYSV_LINK_MAX, including directory parent
+ * references. Preserve the existing wider behavior of other profiles. */
+static unsigned directory_link_limit(const Volume *v)
+{
+    return v->flavor<=SYSV_R4&&!v->extended&&!v->isc_long&&!v->bitmap_block?126u:65535u;
+}
 static int create_node(void *handle,const char *path,uint32_t type,const char *target)
 {
     Volume *v=mounted(handle);if(!v)return IFS_FS_INVALID;
@@ -1340,7 +1347,7 @@ static int create_node(void *handle,const char *path,uint32_t type,const char *t
         p16(raw,modes[type],v->be);p16(raw+2,directory?2:1,v->be);
         p16(raw+4,parent.node.uid,v->be);p16(raw+6,parent.node.gid,v->be);
         if(directory){
-            uint32_t links=u16(dir+2,v->be);if(links==65535)rc=IFS_FS_NO_SPACE;
+            uint32_t links=u16(dir+2,v->be);if(links>=directory_link_limit(v))rc=IFS_FS_NO_SPACE;
             else{p16(dir+2,links+1,v->be);rc=tx_dent(&t,raw,0,id,".",1);}
             if(!rc)rc=tx_dent(&t,raw,DIRENT,parent.node.id,"..",2);
         }
@@ -1440,7 +1447,9 @@ static int rename_impl(void *handle,const char *oldpath,const char *newpath)
         rc=tx_dent(&t,d,b,id,name,len);if(!rc)rc=tx_dent(&t,s,a,0,NULL,olen);
         if(!rc&&node.type==IFS_FS_ENTRY_DIRECTORY&&src.node.id!=dst.node.id){
             uint32_t sl=u16(s+2,v->be),dl=u16(d+2,v->be);uint8_t *raw;
-            if(sl<3||dl==65535)rc=IFS_FS_CORRUPT;
+            if(sl<3||dl<2)rc=IFS_FS_CORRUPT;
+            else if(dl>=directory_link_limit(v)&&!other)rc=IFS_FS_NO_SPACE;
+            else if(dl==65535u)rc=IFS_FS_NO_SPACE;
             else{p16(s+2,sl-1,v->be);p16(d+2,dl+1,v->be);rc=tx_raw_inode(&t,id,&raw);}
             if(!rc)rc=tx_dent(&t,raw,DIRENT,dst.node.id,"..",2);
         }
