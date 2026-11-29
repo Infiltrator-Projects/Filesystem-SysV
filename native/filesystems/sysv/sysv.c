@@ -299,7 +299,7 @@ static int unique_name(Volume *v,const Tree *tree,NameSlot *table,size_t cap,
     table[i]=(NameSlot){offset+1,hash};
     return IFS_FS_OK;
 }
-static int namespace_graph(Volume *v,int repair_counts,uint16_t *counts)
+static int namespace_graph(Volume *v,int repair_counts,uint16_t *counts,uint8_t *orphans)
 {
     size_t bytes=((size_t)v->inodes+1)*sizeof(Namespace);
     Namespace *ns=v->host.allocate(v->host.context,bytes);
@@ -347,7 +347,16 @@ static int namespace_graph(Volume *v,int repair_counts,uint16_t *counts)
          * exactly. Orphans, zero-link live inodes, ambiguous names and
          * directory cycles still require a distinct recovery procedure. */
         if(ns[id].refs!=ns[id].links){
-            if(!repair_counts||!ns[id].refs||ns[id].refs>65535u||!ns[id].links){rc=IFS_FS_CORRUPT;goto done;}
+            if(!repair_counts||ns[id].refs>65535u||!ns[id].links){rc=IFS_FS_CORRUPT;goto done;}
+            if(!ns[id].refs){
+                /* Only disconnected ordinary files with unambiguous
+                 * block ownership can be recovered here. A disconnected
+                 * directory subtree needs separate connectivity repair. */
+                if(id<=2||(ns[id].mode&0170000u)!=0100000u){rc=IFS_FS_CORRUPT;goto done;}
+                if(orphans)orphans[id]=1;
+                if(counts)counts[id]=1;
+                continue;
+            }
         }
         if(counts)counts[id]=(uint16_t)ns[id].refs;
         if(id==2||(ns[id].mode&0170000u)!=0040000u)continue;
@@ -364,7 +373,7 @@ done:
     if(names)v->host.release(v->host.context,names);
     v->host.release(v->host.context,ns);return rc;
 }
-static int check_namespace(Volume *v){return namespace_graph(v,0,NULL);}
+static int check_namespace(Volume *v){return namespace_graph(v,0,NULL,NULL);}
 static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocator_repair)
 {
     const Layout *l=&layouts[v->flavor];
@@ -410,7 +419,7 @@ static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocato
         zero(v->free_map,mapbytes);
         rc=scan_ownership(v,0);
         if(!rc)rc=root_check(v);
-        if(!rc)rc=namespace_graph(v,allow_allocator_repair,NULL);
+        if(!rc)rc=namespace_graph(v,allow_allocator_repair,NULL,NULL);
         if(!rc){
             v->free_blocks=0;
             for(uint32_t b=v->first;b<v->blocks;b++)if(!(v->owned[b/8]&(1u<<(b%8)))){
@@ -534,7 +543,7 @@ static int mount_impl(const IfsFsHostRuntimeV2 *h,void **out,IfsFsVolumeInfoV2 *
     if(slots[i].bitmap_unknown&&!(h->capabilities&IFS_FS_HOST_READ_ONLY)){dispose(&slots[i]);return IFS_FS_UNSUPPORTED;}
     if(slots[i].recovery&&(h->capabilities&IFS_FS_HOST_READ_ONLY)){dispose(&slots[i]);return IFS_FS_UNSUPPORTED;}
     if(!(h->capabilities&IFS_FS_HOST_READ_ONLY)){
-        rc=scan_ownership(&slots[i],1);if(!rc)rc=namespace_graph(&slots[i],slots[i].recovery,NULL);
+        rc=scan_ownership(&slots[i],1);if(!rc)rc=namespace_graph(&slots[i],slots[i].recovery,NULL,NULL);
         if(rc){dispose(&slots[i]);return rc;}
     }
     slots[i].token=++generation;*out=(void *)slots[i].token;info(&slots[i],o);return IFS_FS_OK;
@@ -1351,6 +1360,18 @@ static void release_plan(void *handle,void *plan)
 /* Explicit repair only: recover a complete, internally consistent inode
  * and namespace graph after an interrupted allocator publication. Never
  * choose a winner for duplicate blocks, orphaned names or broken links. */
+/* Preserve every disconnected regular inode. Prefer a pre-existing
+ * lost+found directory; otherwise use deterministic short names in root.
+ * No parent is guessed and no allocated inode is erased. All changes
+ * are staged before the original native dirty-state transaction. */
+static void recovery_name(char name[14],uint32_t id,uint32_t suffix)
+{
+    name[0]='#';
+    for(unsigned j=0;j<5;j++){name[5-j]=(char)('0'+id%10u);id/=10u;}
+    name[6]='.';
+    for(unsigned j=0;j<5;j++){name[11-j]=(char)('0'+suffix%10u);suffix/=10u;}
+    name[12]=0;
+}
 static int repair_impl(void *handle,uint32_t flags,uint64_t *repairs)
 {
     if(!repairs||flags)return IFS_FS_INVALID;
@@ -1358,43 +1379,66 @@ static int repair_impl(void *handle,uint32_t flags,uint64_t *repairs)
     if(v->host.capabilities&IFS_FS_HOST_READ_ONLY)return IFS_FS_ACCESS;
     if(!v->recovery){uint64_t errors;return check_impl(handle,0,&errors);}
     int rc=scan_ownership(v,1);if(rc)return rc;
-    size_t bytes=((size_t)v->inodes+1)*sizeof(uint16_t);
+    size_t count=(size_t)v->inodes+1,bytes=count*sizeof(uint16_t);
     uint16_t *counts=v->host.allocate(v->host.context,bytes);
-    if(!counts)return IFS_FS_NO_MEMORY;
-    zero(counts,bytes);
-    rc=namespace_graph(v,1,counts);if(rc)goto done;
+    uint8_t *orphans=v->host.allocate(v->host.context,count);
+    if(!counts||!orphans){
+        if(counts)v->host.release(v->host.context,counts);
+        if(orphans)v->host.release(v->host.context,orphans);
+        return IFS_FS_NO_MEMORY;
+    }
+    zero(counts,bytes);zero(orphans,count);
+    Tx t={.v=v};
+    rc=namespace_graph(v,1,counts,orphans);if(rc)goto done;
     const Layout *l=&layouts[v->flavor];
-    uint8_t sb[1024];rc=rd(v,v->super_at,sb,l->bytes);if(rc)goto done;
-    unsigned off=l->inodes,n=0,total=0;zero(sb+off,200);
-    for(uint32_t id=3;id<=v->inodes;id++){
-        uint8_t raw[INODE];rc=rd(v,inode_at(v,id),raw,INODE);if(rc)goto done;
-        if(!u16(raw,v->be)&&!u16(raw+2,v->be)){total++;if(n<100)p16(sb+off+2*n++,id,v->be);}
-    }
-    p16(sb+l->ninode,n,v->be);p16(sb+l->tinode,total,v->be);
-    uint8_t dirty[1024];copy(dirty,sb,l->bytes);
-    if(v->flavor<=SYSV_R4)p32(dirty+l->dirty,v->r4?SYSV_ACTIVE:0,v->be);
-    else dirty[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0:1);
-    v->stale=1;rc=wr(v,v->super_at,dirty,l->bytes);if(!rc)rc=flush(v);
+    rc=rd(v,v->super_at,t.sb,l->bytes);if(rc)goto done;
+    t.free=v->host.allocate(v->host.context,(v->blocks+7u)/8);
+    if(!t.free){rc=IFS_FS_NO_MEMORY;goto done;}
+    copy(t.free,v->free_map,(v->blocks+7u)/8);
+    /* The transaction reads a dirty or damaged original superblock.
+     * Its staged final image must carry the original format's clean state. */
+    if(v->flavor<=SYSV_R4)p32(t.sb+l->dirty,v->r4?SYSV_OK-u32(t.sb+l->time,v->be):SYSV_BAD,v->be);
+    else t.sb[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0x46:0);
     uint64_t corrected=0;
+    Node destination={0};uint8_t *dir=NULL;
     for(uint32_t id=2;!rc&&id<=v->inodes;id++){
+        if(cancel(v)){rc=IFS_FS_BUSY;break;}
         if(!counts[id])continue;
-        uint8_t raw[INODE];rc=rd(v,inode_at(v,id),raw,INODE);if(rc)break;
-        if(u16(raw+2,v->be)!=counts[id]){
-            p16(raw+2,counts[id],v->be);
-            rc=wr(v,inode_at(v,id),raw,INODE);if(!rc)corrected++;
+        uint8_t stored[INODE];rc=rd(v,inode_at(v,id),stored,INODE);if(rc)break;
+        if(u16(stored+2,v->be)!=counts[id]){
+            uint8_t *raw;rc=tx_raw_inode(&t,id,&raw);if(rc)break;
+            p16(raw+2,counts[id],v->be);corrected++;
         }
+        if(!orphans[id])continue;
+        if(!dir){
+            Entry entry;
+            rc=resolve(v,"/lost+found",&entry);
+            if(rc==IFS_FS_OK&&entry.node.type==IFS_FS_ENTRY_DIRECTORY)destination=entry.node;
+            else if(rc==IFS_FS_NOT_FOUND||rc==IFS_FS_OK)rc=inode(v,2,&destination);
+            if(rc)break;
+            rc=tx_raw_inode(&t,destination.id,&dir);if(rc)break;
+        }
+        /* Append to the staged directory, not a reused slot found in
+         * the old directory. Generated names are unique per inode.
+         * Existing names are checked before choosing the suffix. */
+        char name[14];uint64_t unused;uint32_t existing=0;
+        for(uint32_t suffix=0;suffix<100000u;suffix++){
+            recovery_name(name,id,suffix);
+            rc=dir_slot(v,&destination,name,12,&unused,&existing);if(rc||!existing)break;
+        }
+        if(rc)break;
+        if(existing){rc=IFS_FS_NO_SPACE;break;}
+        uint32_t at=u32(dir+8,v->be);
+        if(at/DIRENT>=MAX_DIR_ENTRIES){rc=IFS_FS_NO_SPACE;break;}
+        rc=tx_dent(&t,dir,at,id,name,12);
+        if(!rc)corrected++;
     }
-    if(!rc)rc=flush(v);
-    if(!rc)rc=check_namespace(v);
-    if(!rc)rc=build_free(v,sb);
-    if(!rc)rc=flush(v);
-    if(!rc){
-        if(v->flavor<=SYSV_R4)p32(sb+l->dirty,v->r4?SYSV_OK-u32(sb+l->time,v->be):SYSV_BAD,v->be);
-        else sb[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0x46:0);
-        rc=wr(v,v->super_at,sb,l->bytes);if(!rc)rc=flush(v);
-    }
-    if(!rc){v->recovery=0;v->stale=0;v->revision++;*repairs=1+corrected;}
+    if(!rc&&dir)rc=touch(v,dir,6);
+    if(!rc)rc=tx_commit(&t);
+    if(!rc){v->recovery=0;*repairs=1+corrected;}
 done:
+    tx_end(&t);
+    v->host.release(v->host.context,orphans);
     v->host.release(v->host.context,counts);
     return rc;
 }
