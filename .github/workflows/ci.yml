@@ -96,7 +96,13 @@ jobs:
           curl -fLsS --retry 1 --max-time 100 --max-filesize 350000000 'https://files.42718.net/mirror/tenox/os/interactiveunix/3.x/ix30-86box.rar' -o build/isc-installed/ix30.rar
           sha256sum build/isc-installed/ix30.rar
           7z l build/isc-installed/ix30.rar | tail -n 50
-          7z x -y -obuild/isc-installed/extracted build/isc-installed/ix30.rar >/dev/null
+          mkdir -p build/isc-installed/extracted
+          if ! command -v unrar >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq unrar
+          fi
+          unrar p -inul build/isc-installed/ix30.rar ix30.hdd > build/isc-installed/extracted/ix30.hdd
+          test "$(stat -c %s build/isc-installed/extracted/ix30.hdd)" = 513515520
           find build/isc-installed/extracted -type f -printf '%s %p\n' | sort -nr | head -n 30
           find build/isc-installed/extracted -type f -size +10M -size -1200M -print0 | while IFS= read -r -d '' img; do
             file "$img"
