@@ -1213,7 +1213,7 @@ static int tx_commit(Tx *t)
      * allocation. Retain the native free stack and every link block in
      * that case; rebuilding it would add unnecessary writes and failure
      * windows. The pre/post ownership checks remain mandatory. */
-    int allocation_changed=!same(v->free_map,t->free,(v->blocks+7u)/8u);
+    int allocation_changed=v->recovery||!same(v->free_map,t->free,(v->blocks+7u)/8u);
     uint8_t *old=v->free_map;v->free_map=t->free;t->free=old;
     if(allocation_changed)rc=build_free(v,t->sb);
     if(!rc)rc=flush(v);
