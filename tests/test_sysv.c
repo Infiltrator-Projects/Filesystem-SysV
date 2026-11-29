@@ -393,8 +393,16 @@ int main(int argc,char **argv)
         /* A live but unreachable inode must not be discarded as free. */
         memcpy(disk,saved,sizeof disk);
         unsigned root_block=2+(sizeof disk/B)/32;
-        memset(disk+root_block*B+3*16,0,16);
-        assert(core->mount(&h,&v,&i)==IFS_FS_CORRUPT&&!v&&!allocs);
+        memset(disk+root_block*B+2*16,0,16); /* first: inode 3, with data */
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(vol->check(v,0,&errors)==IFS_FS_CORRUPT&&errors==1);
+        assert(vol->repair(v,0,&repaired)==0&&repaired==2);
+        assert(vol->check(v,0,&errors)==0&&!errors);
+        assert(core->read(v,"/#00003.00000",0,out,8)==0&&!memcmp(out,"PRESERVE",8));
+        assert(core->unmount(v)==0&&!allocs);
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(core->read(v,"/#00003.00000",0,out,8)==0&&!memcmp(out,"PRESERVE",8));
+        assert(core->unmount(v)==0&&!allocs);
         /* Byte-authored duplicate names without cross-linked blocks. */
         memcpy(disk,saved,sizeof disk);
         unsigned first_data=2+(sizeof disk/B)/32;
