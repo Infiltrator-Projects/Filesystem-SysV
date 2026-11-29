@@ -117,21 +117,23 @@ int main(int argc,char **argv)
         assert(!memcmp(disk,saved,sizeof disk));
       }
     }
-    if(hosted)for(unsigned variant=1;variant<=12;variant++)for(sector=512;sector<=4096;sector*=8){
-        memset(disk,0,sizeof(disk));B=variant<=4?1024:variant<=8?512:2048;
+    if(hosted)for(unsigned variant=1;variant<=17;variant++)for(sector=512;sector<=4096;sector*=8){
+        memset(disk,0,sizeof(disk));B=variant<=4?1024:variant<=8?512:variant<=12?2048:variant<=15?512:1024;
         IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
           .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
           .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
           .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
-        assert(vol->format(&h,variant,"NATIVE",0)==0);
-        uint32_t detected=0;assert(core->probe(&h,&detected)==0&&detected==(variant-1)%4+1);
+        const char *initial_label=variant==15?"noname":"NATIVE";
+        const char *new_label=variant==15?"xxxxx ":"MUTATE";
+        assert(vol->format(&h,variant,initial_label,0)==0);
+        uint32_t detected=0;assert(core->probe(&h,&detected)==0&&detected==(variant<=12?(variant-1)%4+1:variant-8));
         void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
         assert(core->mount(&h,&v,&i)==0&&v&&i.block_bytes==B);
         uint64_t initial=i.free_bytes,errors=99;
         assert(vol->check(v,0,&errors)==0&&!errors);
-        assert(vol->set_label(v,"MUTATE")==0);
+        assert(vol->set_label(v,new_label)==0);
         char label[8];uint32_t labelbytes;
-        assert(vol->label(v,label,sizeof(label),&labelbytes)==0&&labelbytes==6&&!strcmp(label,"MUTATE"));
+        assert(vol->label(v,label,sizeof(label),&labelbytes)==0&&labelbytes==6&&!strcmp(label,new_label));
         assert(core->create(v,"/dir",IFS_FS_ENTRY_DIRECTORY)==0);
         assert(core->create(v,"/dir/file",IFS_FS_ENTRY_FILE)==0);
         IfsFsMetadataV2 metadata={.structure_bytes=sizeof(metadata),.mask=IFS_FS_META_SET_MODE|IFS_FS_META_SET_TIMES,
@@ -186,7 +188,7 @@ int main(int argc,char **argv)
         assert(core->remove(v,"/a")==0&&core->remove(v,"/b")==0);
         assert(core->unmount(v)==0&&!allocs);
         assert(core->mount(&h,&v,&i)==0&&v);
-        assert(vol->label(v,label,sizeof(label),&labelbytes)==0&&!strcmp(label,"MUTATE"));
+        assert(vol->label(v,label,sizeof(label),&labelbytes)==0&&!strcmp(label,new_label));
         assert(meta->get(v,"/moved",&metadata)==0&&metadata.mode==0100600&&metadata.owner==42&&metadata.group==123);
         assert(core->read(v,"/moved",0,out,1027)==0&&!memcmp(out,data,1027));
         /* Interrupt immediately after durable dirty publication. No
