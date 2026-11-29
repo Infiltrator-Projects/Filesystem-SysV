@@ -46,9 +46,9 @@ typedef struct {
     IfsFsHostRuntimeV2 host;
     uint32_t block,blocks,inodes,first,free_blocks,variant;
     unsigned be,r4,flavor,extended,bitmap_unknown,bitmap_readonly;
-    uint32_t bitmap_block,bitmap_list,bitmap_count;
-    /* A single 1KiB list can reference at most 256 bitmap zones. */
-    uint32_t bitmap_zones[256];
+    uint32_t bitmap_block,bitmap_count,bitmap_list_count,bitmap_cluster;
+    uint32_t bitmap_lists[50],*bitmap_zones;
+    uint8_t *bitmap_reserved_map;
     uint64_t super_at,prefix;
     uint8_t *free_map,*owned;
     unsigned stale,recovery;
@@ -79,15 +79,20 @@ static int free_zone(const Volume *v,uint32_t b)
 {return v->free_map&&(v->free_map[b/8]&(1u<<(b%8)));}
 static int bitmap_reserved(const Volume *v,uint32_t b)
 {
-    if(!v->bitmap_block)return 0;
-    if(b==v->bitmap_list||b==v->bitmap_block)return 1;
-    for(uint32_t i=1;i<v->bitmap_count;i++)if(b==v->bitmap_zones[i])return 1;
-    return 0;
+    return v->bitmap_reserved_map&&b<v->blocks&&
+        (v->bitmap_reserved_map[b/8]&(1u<<(b%8)));
 }
 static int usable(const Volume *v,uint32_t b)
 {return b>=v->first&&b<v->blocks&&!bitmap_reserved(v,b)&&!free_zone(v,b);}
+static void bitmap_dispose(Volume *v)
+{
+    if(v->bitmap_zones)v->host.release(v->host.context,v->bitmap_zones);
+    if(v->bitmap_reserved_map)v->host.release(v->host.context,v->bitmap_reserved_map);
+    v->bitmap_zones=NULL;v->bitmap_reserved_map=NULL;
+    v->bitmap_block=v->bitmap_count=v->bitmap_list_count=0;
+}
 static void dispose(Volume *v)
-{if(v->free_map)v->host.release(v->host.context,v->free_map);if(v->owned)v->host.release(v->host.context,v->owned);zero(v,sizeof(*v));}
+{if(v->free_map)v->host.release(v->host.context,v->free_map);if(v->owned)v->host.release(v->host.context,v->owned);bitmap_dispose(v);zero(v,sizeof(*v));}
 static unsigned name_limit(const Volume *v){return v->extended?MAX_NAME:SHORT_NAME;}
 static int signed_super(const uint8_t *sb,unsigned be)
 {uint32_t m=u32(sb+504,be);return m==MAGIC||m==SCO_EXT_MAGIC;}
@@ -219,36 +224,64 @@ static int root_check(const Volume *v)
  * inode graph with zero overlaps or missing zones. Admit only this
  * fully classified geometry; never infer multi-map or journal formats.
  * A nonzero logging inode/transaction/version tail forces read-only. */
+/* Allocate only bounded metadata arrays; membership in the reserved
+ * zone map is constant-time even for a full 24-bit-address volume. */
+static int bitmap_setup(Volume *v,uint32_t count,uint32_t lists)
+{
+    if(!count||!lists||lists>50)return IFS_FS_UNSUPPORTED;
+    v->bitmap_zones=v->host.allocate(v->host.context,(size_t)count*sizeof(uint32_t));
+    v->bitmap_reserved_map=v->host.allocate(v->host.context,(v->blocks+7u)/8);
+    if(!v->bitmap_zones||!v->bitmap_reserved_map){bitmap_dispose(v);return IFS_FS_NO_MEMORY;}
+    zero(v->bitmap_reserved_map,(v->blocks+7u)/8);
+    v->bitmap_count=count;v->bitmap_list_count=lists;
+    return IFS_FS_OK;
+}
+static int bitmap_reserve(Volume *v,uint32_t z)
+{
+    if(z<v->first||z>=v->blocks||bitmap_reserved(v,z))return IFS_FS_CORRUPT;
+    v->bitmap_reserved_map[z/8]|=(uint8_t)(1u<<(z%8));return IFS_FS_OK;
+}
 static int sco_bitmap_geometry(Volume *v,const uint8_t *sb)
 {
-    if(v->be||v->block!=1024||u32(sb+452,0)!=16||u32(sb+456,0)!=1||
-       u32(sb+468,0)!=1)return IFS_FS_UNSUPPORTED;
-    uint32_t span=v->block*8u,count=(v->blocks-v->first+span-1u)/span;
-    if(!count||count>v->block/4)return IFS_FS_UNSUPPORTED;
-    uint32_t map=u32(sb+464,0),list=u32(sb+12,0);
-    if(u32(sb+460,0)!=v->first||map<v->first||map>=v->blocks||
-       list<v->first||list>=v->blocks||map==list)return IFS_FS_CORRUPT;
-    for(unsigned i=16;i<212;i+=4)if(u32(sb+i,0))return IFS_FS_UNSUPPORTED;
-    uint8_t raw[MAX_BLOCK];int rc=rd(v,(uint64_t)list*v->block,raw,v->block);
-    if(rc)return rc;
-    if(u32(raw,0)!=map)return IFS_FS_CORRUPT;
-    /* The independent single-map evidence proves list entries are block
-     * pointers and bits are first-data-zone relative. For larger maps
-     * require exactly enough unique list entries, no extra metadata,
-     * and a complete independent ownership census before exposing any
-     * allocation result. Unlogged, structurally proven lists may use
-     * the same native dirty-state protocol; foreign media qualification
-     * is distinct from implementation. */
-    for(uint32_t i=0;i<count;i++){
-        uint32_t z=u32(raw+4*i,0);
-        if(z<v->first||z>=v->blocks||z==list)return IFS_FS_CORRUPT;
-        for(uint32_t j=0;j<i;j++)if(v->bitmap_zones[j]==z)return IFS_FS_CORRUPT;
-        v->bitmap_zones[i]=z;
+    uint32_t cluster=u32(sb+452,0);
+    if(v->be||v->block!=1024||!cluster||cluster>16||
+       (cluster&(cluster-1))||u32(sb+456,0)!=1)return IFS_FS_UNSUPPORTED;
+    uint32_t span=v->block*8u,per=v->block/4u;
+    uint32_t count=(v->blocks-v->first+span-1u)/span,lists=(count+per-1u)/per;
+    if(!lists||lists>50||u32(sb+468,0)!=lists)return IFS_FS_UNSUPPORTED;
+    uint32_t map=u32(sb+464,0);
+    if(u32(sb+460,0)!=v->first||map<v->first||map>=v->blocks)return IFS_FS_CORRUPT;
+    for(unsigned i=12+lists*4u;i<212;i+=4)if(u32(sb+i,0))return IFS_FS_UNSUPPORTED;
+    int rc=bitmap_setup(v,count,lists);if(rc)return rc;
+    /* The observed single-list structure stores pointers in s_free and
+     * the list block itself stores the bitmap-page addresses. Extend
+     * that indexing by the exact required list count. No alternative
+     * interpretation is accepted: every pointer is unique and every
+     * data zone must reconcile against the independent inode census.
+     * Multi-list layout remains foreign-media qualification pending. */
+    for(uint32_t i=0;i<lists;i++){
+        uint32_t z=u32(sb+12+4*i,0);rc=bitmap_reserve(v,z);
+        if(rc)goto fail;
+        v->bitmap_lists[i]=z;
     }
-    for(unsigned i=count*4u;i<v->block;i+=4)if(u32(raw+i,0))return IFS_FS_UNSUPPORTED;
-    v->bitmap_block=map;v->bitmap_list=list;v->bitmap_count=count;v->bitmap_unknown=0;
+    uint8_t raw[MAX_BLOCK];uint32_t page=0;
+    for(uint32_t i=0;i<lists;i++){
+        if(cancel(v)){rc=IFS_FS_BUSY;goto fail;}
+        rc=rd(v,(uint64_t)v->bitmap_lists[i]*v->block,raw,v->block);
+        if(rc)goto fail;
+        for(uint32_t j=0;j<per;j++){
+            uint32_t z=u32(raw+4*j,0);
+            if(page==count){if(z){rc=IFS_FS_UNSUPPORTED;goto fail;}continue;}
+            rc=bitmap_reserve(v,z);if(rc)goto fail;
+            v->bitmap_zones[page++]=z;
+        }
+    }
+    if(page!=count||v->bitmap_zones[0]!=map){rc=IFS_FS_CORRUPT;goto fail;}
+    v->bitmap_block=map;v->bitmap_cluster=cluster;v->bitmap_unknown=0;
     for(unsigned i=472;i<500;i+=4)if(u32(sb+i,0))v->bitmap_readonly=1;
     return IFS_FS_OK;
+fail:
+    bitmap_dispose(v);return rc;
 }
 static int sco_bitmap_load(Volume *v)
 {
@@ -1730,17 +1763,25 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     v.first=2+inode_blocks;v.inodes=inode_blocks*(block/INODE);
     uint32_t root_block=v.first;
     if(bitmap){
-        uint32_t span=block*8u;
-        v.bitmap_count=(v.blocks-v.first+span-1u)/span;
-        if(!v.bitmap_count||v.bitmap_count>block/4u||
-           v.blocks-v.first<=v.bitmap_count+1u)return IFS_FS_UNSUPPORTED;
-        v.bitmap_block=v.first;v.bitmap_list=v.first+1;
-        for(uint32_t i=0;i<v.bitmap_count;i++)
-            v.bitmap_zones[i]=v.first+i+(i?1u:0u);
-        root_block=v.first+v.bitmap_count+1u;
+        uint32_t span=block*8u,per=block/4u;
+        uint32_t count=(v.blocks-v.first+span-1u)/span,lists=(count+per-1u)/per;
+        if(v.blocks-v.first<=count+lists)return IFS_FS_UNSUPPORTED;
+        int brc=bitmap_setup(&v,count,lists);if(brc)return brc;
+        /* Preserve the released one-list geometry: first map, all list
+         * blocks, remaining maps, and then the root directory. */
+        v.bitmap_block=v.first;v.bitmap_cluster=16;
+        for(uint32_t i=0;i<lists;i++){
+            v.bitmap_lists[i]=v.first+1u+i;
+            brc=bitmap_reserve(&v,v.bitmap_lists[i]);if(brc){dispose(&v);return brc;}
+        }
+        for(uint32_t i=0;i<count;i++){
+            v.bitmap_zones[i]=v.first+i+(i?lists:0u);
+            brc=bitmap_reserve(&v,v.bitmap_zones[i]);if(brc){dispose(&v);return brc;}
+        }
+        root_block=v.first+count+lists;
     }
     v.free_map=h->allocate(h->context,(v.blocks+7u)/8);
-    if(!v.free_map)return IFS_FS_NO_MEMORY;
+    if(!v.free_map){dispose(&v);return IFS_FS_NO_MEMORY;}
     zero(v.free_map,(v.blocks+7u)/8);
     for(uint32_t b=root_block+1;b<v.blocks;b++)v.free_map[b/8]|=(uint8_t)(1u<<(b%8));
     uint8_t sb[1024],data[MAX_BLOCK];zero(sb,sizeof(sb));zero(data,sizeof(data));
@@ -1765,15 +1806,20 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
         rc=wr(&v,(uint64_t)root_block*v.block,data,v.block);
     }
     if(!rc&&bitmap){
-        /* Unlogged single-list native SCO geometry. The list and
-         * every bitmap page occupy reserved zones, not ordinary inodes. */
-        zero(data,v.block);
-        for(uint32_t i=0;i<v.bitmap_count;i++)p32(data+i*4u,v.bitmap_zones[i],0);
-        rc=wr(&v,(uint64_t)v.bitmap_list*v.block,data,v.block);
-        p16(sb+8,65535,0);p32(sb+12,v.bitmap_list,0);
+        /* Emit one pointer per reserved list block in the superblock,
+         * and one pointer per page in those list blocks. */
+        uint32_t page=0,per=v.block/4u;
+        p16(sb+8,65535,0);
+        for(uint32_t i=0;!rc&&i<v.bitmap_list_count;i++){
+            zero(data,v.block);
+            for(uint32_t j=0;j<per&&page<v.bitmap_count;j++,page++)
+                p32(data+j*4u,v.bitmap_zones[page],0);
+            rc=wr(&v,(uint64_t)v.bitmap_lists[i]*v.block,data,v.block);
+            p32(sb+12+i*4u,v.bitmap_lists[i],0);
+        }
         p16(sb+424,1,0);p16(sb+426,400,0);
-        p32(sb+452,16,0);p32(sb+456,1,0);p32(sb+460,v.first,0);
-        p32(sb+464,v.bitmap_block,0);p32(sb+468,1,0);
+        p32(sb+452,v.bitmap_cluster,0);p32(sb+456,1,0);p32(sb+460,v.first,0);
+        p32(sb+464,v.bitmap_block,0);p32(sb+468,v.bitmap_list_count,0);
     }
     if(!rc)rc=build_free(&v,sb);
     if(!rc)rc=flush(&v);

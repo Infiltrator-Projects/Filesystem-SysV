@@ -25,8 +25,12 @@ carrier: all firmware
 build/test_sysv: tests/test_sysv.c Makefile
 	mkdir -p build
 	$(CC) $(BASE) $(CFLAGS) -o $@ $< -ldl
-check: carrier build/test_sysv
+build/test_sco_multilist: tests/sco_multilist.c Makefile
+	mkdir -p build
+	$(CC) $(BASE) $(CFLAGS) -o $@ $< -ldl
+check: carrier build/test_sysv build/test_sco_multilist
 	build/test_sysv ./build/carrier/SYSV.so
 	build/test_sysv ./build/firmware/SYSV.so
+	build/test_sco_multilist ./build/carrier/SYSV.so
 clean:
 	rm -rf build
