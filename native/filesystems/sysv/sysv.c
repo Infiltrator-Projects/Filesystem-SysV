@@ -369,7 +369,9 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
                 Volume candidate=v;candidate.be=order;candidate.block=512;
                 candidate.flavor=SYSV_V7;candidate.variant=order?6:5;
                 candidate.recovery=sb[layouts[SYSV_V7].dirty]!=0;
-                if(candidate.recovery)continue; /* no reliable dirty identity */
+                if(sb[layouts[SYSV_V7].dirty]>1)continue;
+                /* Explicit repair remains separate from discovery; a
+                 * unique complete graph is required even on dirty V7. */
                 int trial=load_layout(&candidate,sb,1);
                 if(!trial){matches++;if(matches==1)winner=candidate;else dispose(&candidate);}
                 else{dispose(&candidate);if(trial==IFS_FS_NO_MEMORY||trial==IFS_FS_IO_ERROR||trial==IFS_FS_BUSY){
@@ -1145,7 +1147,11 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,uint32_t variant,const char *
     zero(v.free_map,(v.blocks+7u)/8);
     for(uint32_t b=v.first+1;b<v.blocks;b++)v.free_map[b/8]|=(uint8_t)(1u<<(b%8));
     uint8_t sb[1024],data[MAX_BLOCK];zero(sb,sizeof(sb));zero(data,sizeof(data));
-    int rc=wr(&v,v.super_at,sb,l->bytes);if(!rc)rc=flush(&v);
+    /* Remove a previous conventional SysV identity before creating
+     * the larger Xenix superblock at its own native location. */
+    int rc=wr(&v,512,sb,512);
+    if(!rc)rc=wr(&v,v.super_at,sb,l->bytes);
+    if(!rc)rc=flush(&v);
     for(uint32_t b=2;!rc&&b<v.first;b++){
         zero(data,v.block);
         if(b==2){
