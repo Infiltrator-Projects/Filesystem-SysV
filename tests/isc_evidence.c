@@ -48,10 +48,13 @@ static void fs(const unsigned char *p,size_t n,const char *prefix,size_t base)
 {
     const unsigned char *sb=p+512;
     uint32_t first=u16(sb),blocks=u32(sb+4),type=u32(sb+508);
+    unsigned long_names=type==0x10||type==0x20||type==0x30;
+    if(long_names)type>>=4;
     if(type<1||type>3)return;
     uint32_t b=256u<<type;
     if(first<3||first>=blocks||blocks>n/b||(first-2)>65535u/(b/64))return;
-    printf("ISC filesystem base=%zu magic=%08x type=%u first=%u blocks=%u\n",base,u32(sb+504),type,first,blocks);
+    printf("ISC filesystem base=%zu magic=%08x type=%u first=%u blocks=%u S5L=%u\n",base,u32(sb+504),u32(sb+508),first,blocks,long_names);
+    unsigned dirs=0;
     for(uint32_t id=1;id<=(first-2)*b/64;id++){
         const unsigned char *ino=p+2*b+(id-1)*64;
         uint32_t mode=u16(ino)&0170000u,len=u32(ino+8);
@@ -69,10 +72,14 @@ static void fs(const unsigned char *p,size_t n,const char *prefix,size_t base)
             printf("ISC inode %u mode=%o size=%u signature=%04x\n",id,mode,len,u16(data));
             save(prefix,id,data,len);
         }
-        if(ok&&mode==0040000u&&id==2){
-            printf("ISC root directory first 128 bytes: ");
-            for(unsigned j=0;j<len&&j<128;j++)printf("%02x",data[j]);
-            puts("");
+        if(ok&&mode==0040000u&&(id==2||(long_names&&dirs<12))){
+            unsigned limit=long_names?1024:128;
+            printf("ISC directory inode=%u size=%u first %u bytes:\n",id,len,limit);
+            for(unsigned j=0;j<len&&j<limit;j++){
+                if(j%32==0)printf("%04x: ",j);
+                printf("%02x",data[j]);if(j%32==31||j+1==len||j+1==limit)puts("");
+            }
+            dirs++;
         }
         free(data);
     }
