@@ -403,5 +403,43 @@ int main(int argc,char **argv)
         memcpy(root+3*16+2,root+2*16+2,14);
         assert(core->mount(&h,&v,&i)==IFS_FS_CORRUPT&&!v&&!allocs);
     }
+    /* AFS/EAFS native directory and data layout, with opaque bitmap.
+     * These are namespace fixtures, not fabricated bitmap qualification. */
+    if(hosted)for(unsigned extended=0;extended<2;extended++){
+        memset(disk,0,sizeof disk);sector=512;B=1024;big=0;
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof(h),
+          .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
+          .logical_sector_bytes=sector,.physical_sector_bytes=sector,.maximum_transfer_bytes=4096,
+          .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
+        assert(vol->format(&h,extended?18:3,"SCO",0)==0);
+        void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
+        const char *path=extended?"/long-native-eafs-file":"/afs-file";
+        assert(core->mount(&h,&v,&i)==0&&v);
+        assert(core->create(v,path,IFS_FS_ENTRY_FILE)==0);
+        assert(core->write(v,path,0,"SCO-PROOF",9)==0);
+        assert(core->unmount(v)==0&&!allocs);
+        p16(disk+512+8,65535);
+        /* Opaque bytes must never be interpreted as the SysV chain. */
+        memset(disk+512+12,0xa5,200);
+        memcpy(saved,disk,sizeof disk);
+        uint32_t variant=0;
+        assert(core->probe(&h,&variant)==0&&variant==(extended?14u:12u));
+        assert(core->mount(&h,&v,&i)==IFS_FS_UNSUPPORTED&&!v&&!allocs);
+        h.capabilities=IFS_FS_HOST_READ_ONLY;h.write_at=NULL;h.flush=NULL;
+        assert(core->mount(&h,&v,&i)==0&&v);
+        char out[9];assert(core->read(v,path,0,out,9)==0&&!memcmp(out,"SCO-PROOF",9));
+        uint64_t errors=99;assert(vol->check(v,0,&errors)==IFS_FS_UNSUPPORTED);
+        void *plan=NULL;assert(defrag->plan(v,path,0,&plan)==IFS_FS_UNSUPPORTED&&!plan);
+        uint64_t at=0;unsigned unknown=0;IfsFsAllocationRangeV2 ranges[8];uint32_t n;
+        while(at<h.volume_bytes){
+            assert(allocation->map(v,at,ranges,8,&n)==0&&n);
+            for(unsigned j=0;j<n;j++){
+                assert(ranges[j].state!=IFS_FS_SPACE_FREE);
+                if(ranges[j].state==IFS_FS_SPACE_UNKNOWN)unknown=1;
+                at+=ranges[j].length;
+            }
+        }
+        assert(unknown&&core->unmount(v)==0&&!allocs&&!memcmp(saved,disk,sizeof disk));
+    }
     puts("SysV R2/R4, endian, geometry, free-chain, sparse and indirect reads and native mutations PASS");dlclose(lib);return 0;
 }
