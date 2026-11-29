@@ -15,6 +15,10 @@ enum { MAX_BLOCK=2048,INODE=64,DIRENT=16,SHORT_NAME=14,MAX_NAME=255,SLOTS=8,
 #define MAGIC UINT32_C(0xfd187e20)
 #define SCO_EXT_MAGIC UINT32_C(0xfd187e21)
 #define XENIX_MAGIC UINT32_C(0x002b5544)
+#define SYSV_ACTIVE UINT32_C(0x5e72d81a)
+#define SYSV_BAD UINT32_C(0xcb096f43)
+#define SYSV_BAD_BLOCK UINT32_C(0xbadbc14b)
+#define SYSV_OK UINT32_C(0x7c269d38)
 enum {SYSV_R2,SYSV_R4,SYSV_XENIX,SYSV_COHERENT,SYSV_V7};
 typedef struct {unsigned fsize,nfree,free,ninode,inodes,time,tfree,tinode,label,cache,chunk,dirty,bytes;} Layout;
 /* Native offsets derived from the packed historical superblock layouts.
@@ -385,10 +389,19 @@ static int discover(const IfsFsHostRuntimeV2 *h,Volume *out)
         uint32_t type=u32(sb+508,v.be),state=u32(sb+500,v.be);
         if(type<1||type>3)return IFS_FS_UNSUPPORTED;
         v.block=256u<<type;
-        int r2=state==UINT32_C(0xcb096f43),r4=state==UINT32_C(0x7c269d38)-u32(sb+420,v.be);
+        uint32_t stamp=u32(sb+420,v.be);
+        int r2=state==SYSV_BAD,r4=state==SYSV_OK-stamp;
+        /* R2 uses the same literal that R4 uses for a bad root. A
+         * recognized R4 bad-block mark is not an allocator-only repair:
+         * no bad-block data is silently discarded. Active states are
+         * accepted only under the recovery graph validation below. */
+        if(state==SYSV_BAD_BLOCK||state+stamp==SYSV_BAD_BLOCK)return IFS_FS_UNSUPPORTED;
         if(r2==r4){
-            if(state!=0||r2)return IFS_FS_UNSUPPORTED;
-            v.recovery=1;r4=u32(sb+420,v.be)>=315532800u;
+            if(r2)return IFS_FS_UNSUPPORTED;
+            if(state==SYSV_ACTIVE||state+stamp==SYSV_ACTIVE){v.recovery=1;r4=1;}
+            else if(state==0){v.recovery=1;r4=v.extended||stamp>=315532800u;}
+            else if(state+stamp==SYSV_BAD){v.recovery=1;r4=1;}
+            else return IFS_FS_UNSUPPORTED;
         }
         if(v.extended&&!r4)return IFS_FS_UNSUPPORTED;
         v.r4=(unsigned)r4;v.flavor=r4?SYSV_R4:SYSV_R2;
@@ -822,7 +835,7 @@ static int tx_commit(Tx *t)
         if(v->r4)p32(t->sb+l->dirty,UINT32_C(0x7c269d38)-(uint32_t)now,v->be);
     }
     uint8_t dirty[1024];int rc=rd(v,v->super_at,dirty,l->bytes);if(rc)return rc;
-    if(v->flavor<=SYSV_R4)p32(dirty+l->dirty,0,v->be);
+    if(v->flavor<=SYSV_R4)p32(dirty+l->dirty,v->r4?SYSV_ACTIVE-u32(dirty+l->time,v->be):0,v->be);
     else dirty[l->dirty]=(uint8_t)(v->flavor==SYSV_XENIX?0:1);
     v->stale=1;
     rc=wr(v,v->super_at,dirty,l->bytes);if(!rc)rc=flush(v);if(rc)return rc;
