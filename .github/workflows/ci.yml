@@ -113,6 +113,26 @@ jobs:
             file "$f"
             strings -a "$f" | grep -Ei 's5l|ldirect|long.?name' | head -n 30 || :
           done
+      - name: Inspect named ISC S5L routines (research only)
+        continue-on-error: true
+        run: |
+          set -eu
+          cc -std=c11 -Wall -Wextra -Werror tests/isc_coff.c -o build/isc_coff
+          for f in build/isc-binaries/installed-660.bin build/isc-binaries/installed-1474.bin; do
+            test -f "$f" || continue
+            build/isc_coff "$f" build/isc-text.bin > build/isc-symbols.txt
+            cat build/isc-symbols.txt
+            while read -r kind name start stop base; do
+              test "$kind" = RANGE || continue
+              case "$name" in
+                *dir*|*name*|*mount*|*lookup*|*search*|*enter*)
+                  echo "ISC routine $name"
+                  objdump -D -b binary -m i386 --adjust-vma="$base" --start-address="$start" --stop-address="$stop" build/isc-text.bin | head -n 450 || :
+                  ;;
+              esac
+            done < build/isc-symbols.txt
+            break
+          done
       - name: Independent original V7 image exchange (test only)
         run: |
           set -eu
