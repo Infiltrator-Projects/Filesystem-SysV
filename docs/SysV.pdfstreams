@@ -15,7 +15,8 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F1 11 Tf 43 551 Td (11. Independent consistency checking) Tj ET
 0.08 0.14 0.20 rg BT /F1 11 Tf 43 535 Td (12. Implementation and qualification boundary) Tj ET
 0.08 0.14 0.20 rg BT /F1 11 Tf 43 519 Td (13. Sources and qualification boundary) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 1) Tj ET
+0.08 0.14 0.20 rg BT /F1 11 Tf 43 503 Td (14. Version 1.0.0 - qualification and supported scope) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 1 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -29,7 +30,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 650 Td (interchangeable encoding. Root inode is 2 and inode 1 is traditionally associated) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 636 Td (with bad blocks. Inode zero means no object. Filesystem zones are allocation units) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 622 Td (and must be distinguished from host sectors and device I/O buffers.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 2) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 2 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -44,7 +45,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 636 Td (512, 1024 and 2048-byte zones. Coherent normally uses 512. Never identify a variant) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 622 Td (solely by a guessed block size; confirm superblock structure, root inode and) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 608 Td (plausible filesystem bounds.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 3) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 3 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -64,7 +65,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 556 Td (interpretations. SYSV_MAGIC_BASE-derived VFS identifiers are not on-media) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 542 Td (signatures; use the variant detection and byte-order evidence in super.c.) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 528 Td (Unambiguous profile admission is mandatory before writes.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 4) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 4 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -79,7 +80,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 636 Td (and 446. State at 500, magic at 504, zone-size type at 508. The clean-state) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 622 Td (relation uses 0x7C269D38 minus the update time. Apply the relation only to the) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 608 Td (verified Release 4 profile.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 5) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 5 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -94,7 +95,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 636 Td (100-entry free stack and 100-inode cache within a larger superblock; the clean byte) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 622 Td (is 0x46. Coherent uses 64 free-stack entries and 100 inode-cache entries plus) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 608 Td (interleave parameters. Do not apply Release 4 offsets to these layouts.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 6) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 6 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -109,7 +110,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 636 Td (byte. Validate against the first data zone and maximum available inode slots.) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 622 Td (Device-special inodes can interpret the mapping field differently from ordinary) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 608 Td (files. A nonzero link count alone does not validate a mode or data mapping.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 7) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 7 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -125,7 +126,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 622 Td (zone to bytes using the selected profile. Treat zero addresses as absent mappings) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 608 Td (where the format permits holes; bound traversal against file length, address width) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 594 Td (and volume geometry.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 8) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 8 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -141,7 +142,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 622 Td (decrements its link count and reclaims storage only after the final valid reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 608 Td (and any host open-handle semantics are resolved. Historical symbolic-link) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 594 Td (conventions vary by profile.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 9) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 9 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -158,7 +159,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 608 Td (address, detect repeated zones and cycles, and update total counters without) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 594 Td (underflow. Free inodes are cached separately and replenished by scanning the inode) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 580 Td (table.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 10) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 10 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -174,7 +175,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 622 Td (owning direct or indirect pointer after copying and verifying data; reinsert the) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 608 Td (old zone into the free-list structure only after publication is safe. Validate) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 594 Td (failure ordering and native repair compatibility before writes are allowed.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 11) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 11 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -190,7 +191,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 622 Td (data, full fourteen-byte names, direct-to-indirect boundaries, empty and full free) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 608 Td (stacks, mixed-endian fields and deliberately damaged superblocks. Do not repair) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 594 Td (ambiguities by assuming a different System V profile.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 12) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 12 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -208,7 +209,7 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 594 Td (README and qualification records. The intended package paths are) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 580 Td (/System/Filesystems/ and /System/Resources/Documentation/; the reference is not an) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 566 Td (installation or release-status claim.) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 13) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 13 / 15) Tj ET
 
 %%Page
 0.06 0.15 0.23 rg 0 768 595 74 re f
@@ -229,4 +230,32 @@ BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 542 Td (Retained source:) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 528 Td (https://github.com/Infiltrator-Projects/Filesystems/blob/101026021d9088d80b7f0f) Tj ET
 0.08 0.14 0.20 rg BT /F3 10 Tf 43 514 Td (472d9061f0e2c688a3/native/filesystems/sysv/linux/sysv.h \(blob 0a48b2e7ed\).) Tj ET
-0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Historical development and engineering reference | 14) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 14 / 15) Tj ET
+%%Page
+0.06 0.15 0.23 rg 0 768 595 74 re f
+1 1 1 rg BT /F2 10 Tf 43 811 Td (INFILTRATOR / FILESYSTEM ENGINEERING) Tj ET
+BT /F2 22 Tf 43 784 Td (SysV - technical reference) Tj ET
+0.08 0.14 0.20 rg BT /F2 14 Tf 43 736 Td (14. Version 1.0.0 - native qualification) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 711 Td (Operation-local inode and directory block cursors, geometry-sized staged) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 697 Td (changes, and preservation of unchanged free stacks or bitmaps. Explicit recovery) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 683 Td (always reconstructs the allocator. Full pre- and post-mutation ownership and) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 669 Td (namespace checks remain mandatory.) Tj ET
+0.08 0.14 0.20 rg BT /F2 14 Tf 43 643 Td (Measured resource use) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 618 Td (Directory lookup host reads: 44 -> 3.) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 592 Td (Existing-file overwrite: 434 -> 30 host reads; 6 -> 4 host writes.) Tj ET
+0.08 0.14 0.20 rg BT /F2 14 Tf 43 566 Td (Independent qualification) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 541 Td (Run 46254231587: 200,000 seeded model operations, eight independent concurrent) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 527 Td (volumes and 16,000 operations; 512 and 4096 byte host sectors. Final release) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 513 Td (revision requires all CI gates.) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 487 Td (Fresh independent model, raw native free-list oracle, relocation, interrupted) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 473 Td (recovery, firmware reader, original V7 and archived media checks. Specialized) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 459 Td (historical-media and SCO bitmap gates retained.) Tj ET
+0.08 0.14 0.20 rg BT /F2 14 Tf 43 433 Td (Stable scope and limitations) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 408 Td (29 native format selectors, R2/R4, V7, Coherent, Xenix, ES51K, and the supported) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 394 Td (unlogged AFS/EAFS bitmap profiles. Logged-volume mutation, ISC S5L long names,) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 380 Td (additional unqualified historical variants, physical UEFI execution and) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 366 Td (ambiguous damage repair are not included in the stable scope. Original) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 352 Td (multi-list bitmap compatibility is not independently established.) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 326 Td (The generic amd64 DEB and native source-first RUN are published only after) Tj ET
+0.08 0.14 0.20 rg BT /F3 10 Tf 43 312 Td (exact-revision qualification. No production VFS, FUSE or external formatter.) Tj ET
+0.2 0.3 0.4 rg BT /F1 9 Tf 43 32 Td (Version 1.0.0 | Native SysV | 15 / 15) Tj ET
