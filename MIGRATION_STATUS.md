@@ -1,13 +1,5 @@
 # SysV Common V2 migration
 
-Independent read-only System V Release 2 and Release 4 candidate.
-Supports conventional clean superblocks at byte 512, both byte orders,
-512/1024/2048-byte filesystem blocks, complete bounded free-list walk,
-14-byte names, nested directories, sparse regular files, direct and
-single/double/triple indirect addressing and link metadata. The hosted
-and AMD64 firmware builds share one source and carrier.
+Native R2/R4, both byte orders, 512/1024/2048-byte reading and native 1024-byte formatting. Namespace mutation, link operations, sparse indirect-tree allocation and truncation, labels, complete allocation and namespace validation, dense-file defragmentation, and bounded explicit dirty-state allocator recovery are implemented through Common V2. Both hosted and freestanding profiles share the native engine.
 
-The byte-authored tests do not constitute independent vintage media
-qualification. Xenix, Coherent, V7, SCO EAFS, nonstandard placements,
-dirty volumes, full allocation ownership verification, formatting,
-mutation, defragmentation and release remain outstanding.
+Outstanding: historical non-R2/R4 variants, nonstandard placements, formatting with alternate block sizes, full metadata mutation, broad structural repair, independent vintage media and physical BOOT qualification. Exact-revision CI must establish each release. No full-format completion claim.
