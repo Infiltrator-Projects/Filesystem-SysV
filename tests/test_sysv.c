@@ -506,6 +506,39 @@ int main(int argc,char **argv)
         assert(!core->remove(v,path));
         assert(!vol->query(v,&i)&&i.free_bytes==initial);
         assert(!core->unmount(v)&&!allocs);
+        /* Exercise real relocation on the bitmap allocator, including
+         * data verification, persisted ownership and interrupted writes. */
+        assert(!core->mount(&h,&v,&i));
+        assert(!core->create(v,"/frag",IFS_FS_ENTRY_FILE));
+        assert(!core->create(v,"/filler",IFS_FS_ENTRY_FILE));
+        uint8_t payload[1024],actual[1024];
+        for(unsigned j=0;j<B;j++)payload[j]=(uint8_t)(j*17u+5u);
+        for(unsigned j=0;j<12;j++){
+            assert(!core->write(v,"/frag",(uint64_t)j*B,payload,B));
+            assert(!core->write(v,"/filler",(uint64_t)j*B,payload,B));
+        }
+        IfsFsExtentV2 extents[20];uint32_t count=0;
+        assert(!defrag->map(v,"/frag",0,extents,20,&count)&&count>1);
+        void *plan=NULL;uint64_t moved=0;
+        assert(!defrag->plan(v,"/frag",0,&plan)&&plan);
+        assert(!defrag->execute(v,plan,&moved)&&moved==12u*B);
+        assert(!defrag->verify(v,plan));defrag->release_plan(v,plan);
+        assert(!defrag->map(v,"/frag",0,extents,20,&count)&&count==1);
+        assert(!core->unmount(v)&&!allocs);
+        assert(!core->mount(&h,&v,&i));
+        for(unsigned j=0;j<12;j++)assert(!core->read(v,"/frag",(uint64_t)j*B,actual,B)&&!memcmp(payload,actual,B));
+        fail_write_after=1;
+        assert(core->write(v,"/frag",0,"X",1)==IFS_FS_IO_ERROR);
+        fail_write_after=-1;
+        assert(!core->unmount(v)&&!allocs);
+        assert(!core->mount(&h,&v,&i));
+        assert(vol->check(v,0,&errors)==IFS_FS_CORRUPT&&errors==1);
+        uint64_t recovery=0;assert(!vol->repair(v,0,&recovery)&&recovery==1);
+        assert(!core->read(v,"/frag",0,actual,B)&&!memcmp(payload,actual,B));
+        assert(!core->remove(v,"/frag")&&!core->remove(v,"/filler"));
+        assert(!vol->check(v,0,&errors)&&!errors);
+        assert(!vol->query(v,&i)&&i.free_bytes==initial);
+        assert(!core->unmount(v)&&!allocs);
         /* Corrupt one free bit into the reserved bitmap zone. Repair
          * must reconstruct the original exact bitmap from ownership. */
         blk(first)[0]|=1;
