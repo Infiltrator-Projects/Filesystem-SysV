@@ -68,6 +68,17 @@ static void fs(const unsigned char *p,size_t n,const char *prefix,size_t base)
             if(z<first||z>=blocks){ok=0;break;}
             memcpy(data+off,p+(size_t)z*b,take);
         }
+        if(ok&&mode==0040000u&&!long_names&&n<=2u*1024u*1024u){
+            for(uint32_t off=0;off+16<=len;off+=16){
+                uint32_t child=u16(data+off);
+                if(child)printf("ISC floppy entry parent=%u inode=%u name=%.14s\n",id,child,data+off+2);
+            }
+        }
+        if(ok&&mode==0100000u&&n<=2u*1024u*1024u&&len>3&&
+           data[0]==0x1f&&(data[1]==0x9d||data[1]==0x8b)){
+            printf("ISC compressed inode %u size=%u magic=%04x\n",id,len,u16(data));
+            save(prefix,id,data,len);
+        }
         if(ok&&(has(data,len,"s5l")||has(data,len,"S5L")||has(data,len,"S51K"))){
             printf("ISC inode %u mode=%o size=%u signature=%04x\n",id,mode,len,u16(data));
             save(prefix,id,data,len);

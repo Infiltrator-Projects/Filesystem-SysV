@@ -157,6 +157,32 @@ jobs:
             done < build/isc-symbols.txt
             break
           done
+      - name: Inspect original ISC development headers and utilities (research only)
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[isc-evidence]')
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          set -eu
+          mkdir -p build/isc-headers/media build/isc-headers/objects
+          curl -fLsS --retry 2 --max-time 60 'https://raw.githubusercontent.com/cspjst/PC-IX/59dc99f40b7b2f700a5164603c780bc879f18c24/sun%20interactive%20unix%204.1.1-20180707T082136Z-001.zip' -o build/isc-headers/media.zip
+          unzip -q build/isc-headers/media.zip -d build/isc-headers/media
+          cc -std=c11 -Wall -Wextra -Werror tests/isc_evidence.c -o build/isc-headers/extract
+          i=0
+          find build/isc-headers/media -type f -name '*.dd' -print0 | while IFS= read -r -d '' img; do
+            i=$((i+1))
+            printf 'ISC MEDIA %s %s\n' "$i" "$img"
+            build/isc-headers/extract "$img" "build/isc-headers/objects/disk-$i" | grep -E 'ISC filesystem|ISC compressed|ISC floppy entry.*(cb|install|[Ss]5[Ll]|mkfs|fsdb|[Zz]$)|ISC inode' | head -n 160 || :
+          done
+          for f in build/isc-headers/objects/*.bin; do
+            test -f "$f" || continue
+            if gzip -dc "$f" > "$f.unpacked" 2>/dev/null; then
+              printf 'ISC UNPACKED %s\n' "$f"
+              file "$f.unpacked"
+              strings -a "$f.unpacked" | grep -Eim 30 's5l(dir|fs|name)|s5l_dir|S5L_MAGIC|struct (ldirect|s5ldirect)|s5l.*(directory|filsys)|/S5L/|sys/.*dir\.h' || :
+            else
+              rm -f "$f.unpacked"
+            fi
+          done
       - name: Independent original V7 image exchange (test only)
         run: |
           set -eu
