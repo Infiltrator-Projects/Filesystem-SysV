@@ -1,5 +1,12 @@
 # Filesystem-SysV
 
+## Conventional System V implementation completion
+
+**Implementation complete — testing pending.** The completion scope is conventional System V Release 2 and Release 4 S5, 512-, 1024- and 2048-byte blocks and supported native byte orders, through the independent Common V2 provider and its freestanding reader. Native formatting, namespace and file mutation, sparse allocation, hardlinks, symbolic links where supported, metadata, allocation and relocation, checking and unambiguous repair are implemented. Destination-replacing rename is already implemented and was verified on main; directory creation and cross-parent directory moves now enforce the same conventional 126-link interoperability limit as hardlink creation. Existing compatible directory replacement at the limit remains permitted because it does not add a net parent reference.
+
+Existing historical derivative implementations are retained unchanged. ISC S5L, SCO intent/transaction logging, additional proprietary formats, additional optimisation and independent qualification do not define completion of conventional System V. The previous release's documented qualification limits remain valid for that immutable release. No new release is asserted by this record.
+
+
 **Version 1.0.0 — supported native Common V2 profiles.** See the final qualification section for exact scope and limits.
 
 Native Common V2 provider for System V Release 2 and Release 4, little/big endian, with 512/1024/2048-byte blocks. Includes historical V7 LE/PDP, Coherent PDP and 1024-byte-block Xenix LE/BE layouts, plus recognized System V track-prefix layouts and pre-signature PDP System V with the original device-information fields.
