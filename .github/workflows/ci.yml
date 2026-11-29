@@ -49,6 +49,7 @@ jobs:
           build/sco_evidence build/sco-btld.img
           build/vintage_media ./build/SYSV.so build/sco-btld.img sco
       - name: Locate original ISC long-directory format evidence (research only)
+        if: github.event_name == 'workflow_dispatch'
         continue-on-error: true
         run: |
           set -eu
@@ -70,6 +71,7 @@ jobs:
             fi
           done
       - name: Extract ISC original filesystem routines (research only)
+        if: github.event_name == 'workflow_dispatch'
         continue-on-error: true
         run: |
           set -eu
@@ -88,6 +90,7 @@ jobs:
             fi
           done
       - name: Locate independent installed ISC disk filesystem (research only)
+        if: github.event_name == 'workflow_dispatch'
         continue-on-error: true
         timeout-minutes: 4
         run: |
@@ -114,6 +117,7 @@ jobs:
             strings -a "$f" | grep -Ei 's5l|ldirect|long.?name' | head -n 30 || :
           done
       - name: Inspect named ISC S5L routines (research only)
+        if: github.event_name == 'workflow_dispatch'
         continue-on-error: true
         run: |
           set -eu

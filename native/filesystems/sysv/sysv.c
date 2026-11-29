@@ -171,7 +171,7 @@ static int dir_record(const Volume *v,const Tree *tree,uint64_t *pos,
         if(!child){if(*len)return IFS_FS_CORRUPT;name[0]=0;return IFS_FS_OK;}
         unsigned n=0;while(n<SHORT_NAME&&raw[n+2])n++;
         if(!n||n>name_limit(v)-*len)return IFS_FS_CORRUPT;
-        for(unsigned j=0;j<n;j++)if(raw[2+j]=='/'||raw[2+j]==92)return IFS_FS_CORRUPT;
+        for(unsigned j=0;j<n;j++)if(raw[2+j]=='/')return IFS_FS_CORRUPT;
         copy(name+*len,raw+2,n);*len+=n;
         if(v->extended&&child==65535u){
             if(n!=SHORT_NAME||*len==MAX_NAME)return IFS_FS_CORRUPT;
@@ -502,6 +502,34 @@ done:
     v->host.release(v->host.context,ns);return rc;
 }
 static int check_namespace(Volume *v){return namespace_graph(v,0,NULL,NULL,NULL);}
+/* SCO supports intent logging on classic S51K as well as AFS/EAFS.
+ * Its log inode is recorded in the superblock and may appear in the
+ * raw root directory even when hidden by the original OS. Recognize
+ * the observed inode references without assigning unproven semantics
+ * to the transaction records. Never run classic allocator recovery
+ * over a recognized log-bearing filesystem. */
+static int sco_classic_log_guard(Volume *v,const uint8_t *sb)
+{
+    if(!v->r4||v->be||v->block!=1024||v->bitmap_unknown)return IFS_FS_OK;
+    uint32_t ilog=u32(sb+476,0),slog=u32(sb+484,0);
+    if(v->extended){
+        for(unsigned i=472;i<500;i+=4)if(u32(sb+i,0)){v->bitmap_readonly=1;break;}
+        return IFS_FS_OK;
+    }
+    if((ilog<3||ilog>v->inodes)&&(slog<3||slog>v->inodes))return IFS_FS_OK;
+    Node root;int rc=inode(v,2,&root);if(rc)return rc;
+    if(root.type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_CORRUPT;
+    if(root.tree.bytes/DIRENT>MAX_DIR_ENTRIES)return IFS_FS_UNSUPPORTED;
+    for(uint64_t at=0;at<root.tree.bytes;){
+        char name[MAX_NAME+1];uint32_t id,len;
+        rc=dir_record(v,&root.tree,&at,&id,name,&len);if(rc)return rc;
+        if(id>=3&&len==9&&((id==ilog&&same(name,".ilog0000",9))||
+                           (id==slog&&same(name,".slog0000",9)))){
+            v->bitmap_readonly=1;return IFS_FS_OK;
+        }
+    }
+    return IFS_FS_OK;
+}
 static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocator_repair)
 {
     const Layout *l=&layouts[v->flavor];
@@ -513,7 +541,8 @@ static int load_layout(Volume *v,const uint8_t *sb,int strict,int allow_allocato
     uint64_t inodes=(uint64_t)(v->first-2)*v->block/INODE;
     if(inodes>(v->extended?65534u:65535u)||inodes<2)return IFS_FS_CORRUPT;
     v->inodes=(uint32_t)inodes;copy(v->label,sb+l->label,6);
-    int rc=IFS_FS_OK;
+    int rc=sco_classic_log_guard(v,sb);if(rc)return rc;
+    if(v->bitmap_readonly&&v->recovery)return IFS_FS_UNSUPPORTED;
     if(v->bitmap_unknown){
         rc=sco_bitmap_geometry(v,sb);
         if(rc!=IFS_FS_OK&&rc!=IFS_FS_UNSUPPORTED)return rc;
@@ -1187,7 +1216,7 @@ static int parent_path(Volume *v,const char *path,Entry *parent,const char **nam
 {
     if(!path||*path!='/')return IFS_FS_INVALID;
     const char *base=path;for(const char *p=path;*p;p++)if(*p=='/')base=p+1;
-    unsigned n=0;while(base[n]){if(n==name_limit(v)||base[n]=='\\')return IFS_FS_INVALID;n++;}
+    unsigned n=0;while(base[n]){if(n==name_limit(v))return IFS_FS_INVALID;n++;}
     if(!n||(n==1&&base[0]=='.')||(n==2&&same(base,"..",2)))return IFS_FS_INVALID;
     size_t prefix=(size_t)(base-path);char *p=v->host.allocate(v->host.context,prefix+1);
     if(!p)return IFS_FS_NO_MEMORY;

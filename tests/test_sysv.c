@@ -484,6 +484,46 @@ int main(int argc,char **argv)
         assert(vol->check(v,0,&errors)==0&&!errors);
         assert(core->unmount(v)==0&&!allocs);
     }
+    /* POSIX names permit a literal backslash byte. Exercise both
+     * ordinary and extended directories without host path normalization. */
+    if(hosted)for(unsigned selector=3;selector<=18;selector+=15){
+        memset(disk,0,sizeof disk);B=1024;sector=512;big=0;
+        IfsFsHostRuntimeV2 h={.abi_version=2,.structure_bytes=sizeof h,
+          .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof disk,
+          .logical_sector_bytes=512,.physical_sector_bytes=512,.maximum_transfer_bytes=4096,
+          .read_at=rd,.write_at=wr,.flush=flush,.allocate=alloc,.release=drop};
+        assert(!vol->format(&h,selector,"NAMES",0));
+        void *v=NULL;IfsFsVolumeInfoV2 i={.structure_bytes=sizeof i};
+        assert(!core->mount(&h,&v,&i));
+        assert(!core->create(v,"/a\\\\b",IFS_FS_ENTRY_FILE));
+        assert(!core->write(v,"/a\\\\b",0,"X",1));
+        assert(!core->rename(v,"/a\\\\b","/c\\\\d"));
+        assert(!core->unmount(v)&&!allocs);
+        assert(!core->mount(&h,&v,&i));
+        char ch;assert(!core->read(v,"/c\\\\d",0,&ch,1)&&ch=='X');
+        assert(!core->remove(v,"/c\\\\d"));
+        uint64_t errors=99;assert(!vol->check(v,0,&errors)&&!errors);
+        assert(!core->create(v,"/.ilog0000",IFS_FS_ENTRY_FILE));
+        assert(!core->create(v,"/.slog0000",IFS_FS_ENTRY_FILE));
+        assert(!core->write(v,"/.ilog0000",0,"LOG",3));
+        assert(!core->unmount(v)&&!allocs);
+        /* Independent byte-authored log references using the offsets
+         * observed on original OpenServer media. No replay is claimed. */
+        p32(disk+512+476,3);p32(disk+512+484,4);
+        memcpy(saved,disk,sizeof disk);
+        assert(core->mount(&h,&v,&i)==IFS_FS_UNSUPPORTED&&!v&&!allocs);
+        assert(!memcmp(saved,disk,sizeof disk));
+        h.capabilities=IFS_FS_HOST_READ_ONLY;h.write_at=NULL;h.flush=NULL;
+        assert(!core->mount(&h,&v,&i));
+        char log[3];assert(!core->read(v,"/.ilog0000",0,log,3)&&!memcmp(log,"LOG",3));
+        assert(!core->unmount(v)&&!allocs);
+        assert(!memcmp(saved,disk,sizeof disk));
+        h.capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE;h.write_at=wr;h.flush=flush;
+        p32(disk+512+500,0x5e72d81au);
+        memcpy(saved,disk,sizeof disk);
+        assert(core->mount(&h,&v,&i)==IFS_FS_UNSUPPORTED&&!v&&!allocs);
+        assert(!memcmp(saved,disk,sizeof disk));
+    }
     /* All five documented SCO cluster settings round-trip through
      * the format options. Invalid values must not change a byte. */
     if(hosted){

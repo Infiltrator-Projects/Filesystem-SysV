@@ -19,3 +19,5 @@ Single-list multi-map bitmap reading, formatting, mutation and repair implemente
 Multi-list native allocation/formatting/repair implementation added for the bounded pointer-array interpretation, with 24-bit geometry and constant-time reserved-map accounting. Original multi-list media qualification remains outstanding.
 
 Documented SCO cluster sizes 1/2/4/8/16 supported on read and native formatting; locality-aware allocation implemented, with invalid option rejection before writes.
+
+Classic SCO log protection and native UNIX backslash-name handling implemented. Original ISC installation and installed-disk evidence tools remain research-only; S5L and intent replay are not implemented.

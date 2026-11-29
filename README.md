@@ -25,3 +25,5 @@ Development support now decodes multiple bitmap zones referenced by a single 1Ki
 Multi-list development extends the same bounded pointer-list representation to the complete 24-bit zone-address range, reserving all list/map blocks with a constant-time bitmap. Sparse-device tests exercise a two-list, 257-map volume over 2 GiB, exact tail bits, native writes and duplicate-list rejection. Original multi-list interoperability remains unqualified; the extension is based on the proven single-list structure, not an independently produced multi-list image.
 
 AFS/EAFS selectors 28/29 now accept the documented native cluster-size choices using Common V2 options `sysv` / `sco-cluster=1`, `2`, `4`, `8`, or `16` (the full string, without NUL). Default 16 is preserved. Allocation prefers the preceding file block's cluster and then nearby clusters; metadata and bitmap ownership remain per block.
+
+Classic SCO S51K/ES51K log-bearing media now refuse writable mounts and allocator recovery when recognized log metadata is present. This is protective detection, not log replay. Literal UNIX backslash filenames are supported through Common V2.
