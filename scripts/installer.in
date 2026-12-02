@@ -19,7 +19,7 @@ mkdir -p "$output"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o source.tar.gz "https://codeload.github.com/Infiltrator-Projects/Filesystem-SysV/tar.gz/@SOURCE@"
+curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o source.tar.gz "https://codeload.github.com/@REPOSITORY@/tar.gz/@SOURCE@"
 curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o common.tar.gz "https://codeload.github.com/Infiltrator-Projects/Libraries/tar.gz/@COMMON@"
 printf '%s  %s\n' '@SOURCE_HASH@' source.tar.gz '@COMMON_HASH@' common.tar.gz | sha256sum --check
 mkdir source

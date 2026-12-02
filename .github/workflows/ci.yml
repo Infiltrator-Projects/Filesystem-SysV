@@ -237,7 +237,7 @@ jobs:
           source_hash=$(sha256sum "$work/source.tar.gz" | cut -d' ' -f1)
           common_hash=$(sha256sum "$work/common.tar.gz" | cut -d' ' -f1)
           run="dist/filesystem-sysv-$version-native-installer.run"
-          sed -e "s/@SOURCE@/$GITHUB_SHA/g" -e "s/@COMMON@/$common/g" -e "s/@SOURCE_HASH@/$source_hash/g" -e "s/@COMMON_HASH@/$common_hash/g" -e "s/@VERSION@/$version/g" scripts/installer.in > "$run"
+          sed -e "s|@REPOSITORY@|$GITHUB_REPOSITORY|g" -e "s/@SOURCE@/$GITHUB_SHA/g" -e "s/@COMMON@/$common/g" -e "s/@SOURCE_HASH@/$source_hash/g" -e "s/@COMMON_HASH@/$common_hash/g" -e "s/@VERSION@/$version/g" scripts/installer.in > "$run"
           chmod +x "$run"
           "$run" --profile aggressive --system-package-mode --build-only --output "$work/native"
           deb="infiltrator-filesystem-sysv_${version}_amd64.deb"
